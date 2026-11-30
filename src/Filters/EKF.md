@@ -582,16 +582,48 @@ $$
 
 Accelerometer readings enter the measurement update to help correct $c$, the multiplier on the body $C_D$ table, rather than driving state propagation. Lookup tables supply model values; position, velocity, and attitude still need to be advanced over time. One simple discretization holds the physics-computed acceleration $\mathbf{a}_k$ constant over $\Delta t$ and uses $\mathbf{p}_{k+1}^{-}=\mathbf{p}_k^{+}+\mathbf{v}_k^{+}\Delta t+\tfrac12\mathbf{a}_k\Delta t^2$ and $\mathbf{v}_{k+1}^{-}=\mathbf{v}_k^{+}+\mathbf{a}_k\Delta t$, while attitude advances using gyro rates; RK4 can instead integrate the full nonlinear rates. The random-walk state's predicted mean stays $\hat{c}_{k+1}^{-}=\hat{c}_k^{+}$, with drift uncertainty accumulated through process noise.
 
-The textbook's Section 1.4 gives the discretization rules for a linear model $\dot{x}=Ax+Bu$: hold $A$, $B$, and $u$ constant over the interval, then use:
+### Simple Example: A Car Speeding Up
+
+Imagine tracking only the speed of a car that starts at **0 m/s** and gains
+**2 m/s every second**. Hybrid and discrete prediction describe that same motion
+in two ways:
+
+- **Hybrid starts with a continuous rate:** speed changes at $2\,\mathrm{m/s^2}$.
+  Integrating this rate over the prediction interval gives the next speed.
+- **Discrete starts with a next-step recipe:** add the speed gained during the
+  interval to the current speed. For a one-second step, add $2\,\mathrm{m/s}$.
 
 $$
 \begin{aligned}
-F &= e^{A\Delta t}, \\
-G &= \int_0^{\Delta t} e^{A\tau}B\,d\tau, \\
-x_{k+1} &= Fx_k+Gu_k.
+\text{Hybrid:}\quad &\dot{v}=2,
+\qquad v(t)=2t \quad \text{when }v(0)=0, \\
+\text{Discrete:}\quad &v_{k+1}=v_k+2\Delta t,
+\qquad v_{k+1}=v_k+2 \quad \text{when }\Delta t=1\,\mathrm{s}.
 \end{aligned}
 $$
 
-These expressions are exact for those constant quantities; freezing time-varying quantities gives an approximation. The shortcut $G=A^{-1}(F-I)B$ requires invertible $A$, while the integral remains valid for singular $A$.
+| Time | Hybrid speed | Discrete speed |
+| --- | --- | --- |
+| 0 seconds | 0 m/s | 0 m/s |
+| 1 second | 2 m/s | 2 m/s |
+| 2 seconds | 4 m/s | 4 m/s |
 
-For our nonlinear rocket, applying these matrix rules to the dynamics Jacobian gives a local error transition; the full state still comes from $f_{d,k}$. The Taylor expansion in the discrete EKF derivation supplies $F_k$ after choosing $f_{d,k}$; it does not itself construct the next-state function. Discretize process noise too: obtain $Q_{d,k}$ from the accumulated-noise integral in study-note Section 6, rather than substituting $Q_c$ unchanged. Reuse measurement-update steps 9–16 and the quaternion error conventions above, deriving $F_k$ in the same error coordinates as $P$.
+For an equally simple uncertainty example, suppose $P$ starts at zero and process
+noise adds one unit of speed variance per second. The hybrid form integrates
+$\dot{P}=1$; the discrete form uses $P_{k+1}=P_k+\Delta t$, or $P_{k+1}=P_k+1$
+for a one-second step. Both give $P=1$ after one second and $P=2$ after two
+seconds, before any measurement corrections. When a sensor reading arrives,
+both use the same Kalman correction.
+
+**The results are the same here:** the discrete recipes are the continuous
+equations already integrated over one step. The distinction concerns how both
+the state and covariance prediction are expressed, rather than an inherent
+accuracy difference. For our nonlinear rocket, a discrete next-state function
+can itself perform RK4 integration; matching state transitions and accumulated
+process noise can make its sampled predictions equivalent to the hybrid form.
+
+Choose the full-state prediction $f_{d,k}$ before deriving its error transition
+$F_k$. Discretize process noise too: obtain $Q_{d,k}$ from the accumulated-noise
+integral in study-note Section 6, rather than substituting $Q_c$ unchanged. Reuse
+measurement-update steps 9–16 and the quaternion error conventions above,
+deriving $F_k$ in the same error coordinates as $P$.
