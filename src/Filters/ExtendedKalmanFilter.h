@@ -3,20 +3,28 @@
 #define EXTENDED_KALMAN_FILTER_H
 #include <ArduinoEigen.h>
 
-extern "C" { //needed since numx is a C library
-#include <numx/autodiff.h>
-}
+#include <numx/numx_types.h>
 
 namespace astra {
 
 class ExtendedKalmanFilter {
 public:
-    using DualVector = Eigen::Matrix<numx_dual_t, Eigen::Dynamic, 1>;
-    using JacobianFunction = numx_status_t (*)(const DualVector &input,
-                                             DualVector &output, void *context);
-    using JacobianEvaluator = numx_status_t (*)(const Eigen::VectorXd &nominalState,
-                                              Eigen::MatrixXd &jacobian,
-                                              void *context);
+    /** Supply local physics values and signed table gradients for navigation Jacobians. */
+    struct NavigationModelInputs {
+        double mass = 0;
+        double thrust = 0;
+        double density = 0;
+        double densityGradient = 0;
+        double soundSpeed = 0;
+        double soundSpeedGradient = 0;
+        double bodyDragCoefficient = 0;
+        double bodyDragCoefficientMachSlope = 0;
+        double referenceArea = 0;
+        double airbrakeDragArea = 0;
+        double airbrakeDragAreaMachSlope = 0;
+        Eigen::Vector3d windENU = Eigen::Vector3d::Zero();
+        Eigen::Vector3d bodyRates = Eigen::Vector3d::Zero();
+    };
 
     int measurementSize;
     int controlSize;
@@ -48,59 +56,31 @@ public:
      */
     void UpdateEKF(const Eigen::VectorXd &z);
 
-    //function to evaluate teh jacobian numerically at that specific
-    //nominal state that we currently are at
-    numx_status_t EvaluateJacobian(JacobianEvaluator evaluator,
-                                  const Eigen::VectorXd &nominalState,
-                                  int outputSize, int errorSize,
-                                  Eigen::MatrixXd &jacobian,
-                                  void *context = nullptr);
+    /** Store a finite square dynamics Jacobian A; errors leave A unchanged. */
+    numx_status_t SetDynamicsJacobian(const Eigen::MatrixXd &value);
 
-    /**
-     * Store an evaluator for the continuous error-dynamics Jacobian A.
-     * A has errorSize rows and columns; stateSize is the nominal state size.
-     * The callback and borrowed context must remain valid while configured.
-     * Configuration does not run the callback; A contains NaNs until updated.
-     * Invalid configuration leaves the evaluator and A unchanged.
-     */
-    numx_status_t SetDynamicsJacobianEvaluator(JacobianEvaluator evaluator,
-                                             int errorSize,
-                                             void *context = nullptr);
+    /** Store a finite measurementSize-by-errorSize H; errors leave H unchanged. */
+    numx_status_t SetMeasurementJacobian(const Eigen::MatrixXd &value);
 
-    /**
-     * Store an evaluator for the measurement Jacobian H in error coordinates.
-     * H has measurementSize rows and errorSize columns. Context is borrowed.
-     * Configuration does not run the callback; H contains NaNs until updated.
-     * Invalid configuration leaves the evaluator and H unchanged.
-     */
-    numx_status_t SetMeasurementJacobianEvaluator(JacobianEvaluator evaluator,
-                                                int errorSize,
-                                                void *context = nullptr);
-
-    /** Update persistent A from a stateSize-component nominal state. */
-    numx_status_t UpdateDynamicsJacobian(const Eigen::VectorXd &nominalState);
-
-    /** Update persistent H from a stateSize-component nominal state. */
-    numx_status_t UpdateMeasurementJacobian(const Eigen::VectorXd &nominalState);
-
-    /** Latest evaluated matrix; check the update status before using it. */
+    /** Return the stored continuous error-dynamics Jacobian A. */
     const Eigen::MatrixXd &GetDynamicsJacobian() const { return A; }
+
+    /** Return the stored measurement Jacobian H in error coordinates. */
     const Eigen::MatrixXd &GetMeasurementJacobian() const { return H; }
 
-    /**
-     * Calculate J(i,j) = d function_i / d input_j using numx forward-mode AD.
-     * The callback fills outputSize dual results using numx_dual_* operations.
-     * context can hold inputs/time that stay fixed during differentiation.
-     * Uses numx_real_t precision (float by default), even though J stores doubles.
-     * Returns NUMX_OK, a callback error, NUMX_ERR_NULL_PTR for a null callback,
-     * or NUMX_ERR_INVALID_ARG for invalid sizes/nonfinite values. J is unchanged
-     * on failure. Scratch buffers are reused when dimensions stay unchanged.
-     * Coordinates are defined by the callback; quaternion errors need their own
-     * error-coordinate model, rather than four independent quaternion entries.
-     */
-    numx_status_t CalculateJacobian(JacobianFunction function,
-                                   const Eigen::VectorXd &input, int outputSize,
-                                   Eigen::MatrixXd &jacobian, void *context = nullptr);
+    /** Evaluate and save the 10-by-10 navigation error-dynamics Jacobian A. */
+    numx_status_t EvaluateDynamicsJacobian(const Eigen::VectorXd &nominalState,
+                                          const NavigationModelInputs &inputs);
+
+    /** Evaluate and save the 3-by-10 body-frame specific-force Jacobian H. */
+    numx_status_t EvaluateAccelerometerJacobian(const Eigen::VectorXd &nominalState,
+                                               const NavigationModelInputs &inputs);
+
+    /** Evaluate and save the barometer Jacobian selecting relative Up position. */
+    numx_status_t EvaluateBarometerJacobian();
+
+    /** Evaluate and save the GPS Jacobian selecting East and North positions. */
+    numx_status_t EvaluateGPSHorizontalJacobian();
 
     /**
      * Mappings for the 11-component [p_ENU, v_ENU, q_wxyz, c] nominal state.
@@ -115,15 +95,15 @@ public:
     static Eigen::Matrix<double, 2, 10> GPSHorizontalJacobian();
 
     /**
-     * Differentiate a sensor model h(x) on the 11-component nominal state and
-     * convert its Jacobian to the 10-component right-local error coordinates.
-     * The callback must use numx dual operations, as in CalculateJacobian.
+     * Convert a supplied sensor Jacobian with 11 nominal-state columns into H
+     * with 10 right-local error columns; this does not differentiate a model.
      * nominalState's quaternion (indices 6..9, w first) must have unit length.
-     * Returns an outputSize-by-10 H; H is unchanged on failure.
+     * Returns a nominalJacobian.rows()-by-10 H; H is unchanged on failure.
      */
-    numx_status_t CalculateNavigationMeasurementJacobian(
-        JacobianFunction measurementModel, const Eigen::VectorXd &nominalState,
-        int outputSize, Eigen::MatrixXd &measurementJacobian, void *context = nullptr);
+    static numx_status_t ConvertNavigationMeasurementJacobian(
+        const Eigen::MatrixXd &nominalJacobian,
+        const Eigen::VectorXd &nominalState,
+        Eigen::MatrixXd &measurementJacobian);
 
 protected:
     // Sized and initialized by the model; nominal and error-state sizes may differ.
@@ -136,27 +116,6 @@ protected:
     Eigen::MatrixXd L; // Process-noise mapping
     Eigen::MatrixXd M; // Measurement-noise mapping
     Eigen::MatrixXd K; // Kalman gain
-
-private:
-    static numx_status_t EvaluateJacobianWithScratch(
-        JacobianEvaluator evaluator, const Eigen::VectorXd &nominalState,
-        int outputSize, int errorSize, Eigen::MatrixXd &jacobian,
-        void *context, Eigen::MatrixXd &scratch);
-
-    JacobianEvaluator dynamicsJacobianEvaluator = nullptr; //symbolic jacobian of A
-    JacobianEvaluator measurementJacobianEvaluator = nullptr; //symbolic jacobian of H
-    void *dynamicsJacobianContext = nullptr;
-    void *measurementJacobianContext = nullptr;
-    int dynamicsErrorSize = 0;
-    int measurementErrorSize = 0;
-    Eigen::MatrixXd evaluatedJacobian;
-    Eigen::MatrixXd dynamicsJacobianCandidate;
-    Eigen::MatrixXd measurementJacobianCandidate;
-    DualVector jacobianInput;
-    DualVector jacobianOutput;
-    Eigen::MatrixXd jacobianResult;
-    Eigen::MatrixXd nominalMeasurementJacobian;
-    Eigen::MatrixXd errorMeasurementJacobian;
 };
 
 } // namespace astra

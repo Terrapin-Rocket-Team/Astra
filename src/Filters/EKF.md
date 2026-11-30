@@ -183,23 +183,46 @@ At zero air-relative speed, set $\mathbf{a}_d$ and the displayed drag Jacobian b
 Attitude blocks must use the same three-component attitude-error coordinates as the covariance, including the thrust term's dependence on attitude through $\hat{\mathbf{z}}_b$ during boost.
 
 **Derive once, evaluate during flight:** derive the Jacobian expressions before
-building firmware, then compile their evaluator into the application. Register
-that evaluator once with `SetDynamicsJacobianEvaluator` and call
-`UpdateDynamicsJacobian(nominalState)` during propagation. The filter retains the
-numerical `A` field, available through `GetDynamicsJacobian()`, and refreshes its
-values at the current predicted state and inputs. The matching measurement
-methods retain `H`. The formulas stay compiled; their numerical values change
-throughout flight. The callback must already use the covariance's error
-coordinates, and a failed evaluation leaves the last successful matrix intact.
-Check every returned status before using that matrix.
+building firmware, then keep their formulas in ordinary compiled functions.
+`EvaluateDynamicsJacobian(nominalState, inputs)` now evaluates this proposal's
+continuous dynamics Jacobian and saves the numeric 10-by-10 `A`.
+`EvaluateAccelerometerJacobian(nominalState, inputs)` evaluates its body-frame
+specific-force Jacobian and saves the numeric 3-by-10 `H`. The nominal input has
+11 components `[p_ENU, v_ENU, q_wxyz, c]`; the matrices use 10 right-local error
+coordinates `[dp_ENU, dv_ENU, dtheta_body, dc]`. The dynamics formulas include
+thrust's attitude coupling and the gyro-driven attitude-error dynamics.
+
+Pass current values in `NavigationModelInputs`: mass, thrust, density and its
+altitude gradient, sound speed and its altitude gradient, body drag coefficient
+and its Mach slope, reference area, combined airbrake drag area and its Mach
+slope, wind in ENU, and body gyro rates. Lookup values and gradients must be
+evaluated at the current estimated altitude/Mach and airbrake setting. Controls
+and wind are held fixed while differentiating, and gravity is constant.
+
+The accelerometer model simplifies to $(T/m)\mathbf{e}_z+R(q)^\top\mathbf{a}_d$:
+thrust cancels out of its attitude derivative in body coordinates. Its `H`
+therefore uses rotated drag derivatives and the right-local attitude sensitivity
+of that rotated drag. The fixed `EvaluateBarometerJacobian()` and
+`EvaluateGPSHorizontalJacobian()` wrappers save their corresponding `H` mappings.
+The configured `measurementSize` must match the selected sensor's row count.
+
+Call the evaluators again as state or inputs change, then read the saved matrices
+through `GetDynamicsJacobian()` and `GetMeasurementJacobian()`. Numeric setters
+remain available for other models. No function pointers or symbolic expressions
+are stored onboard; check each returned status because invalid input leaves the
+last saved matrix intact. These helpers do not implement the prediction or
+measurement-correction loop.
 
 `tools/generate_ekf_jacobian.py` provides offline symbolic derivation with SymPy
 from supplied model equations. It does not implement the full rocket dynamics or
 derive the quaternion error dynamics. See the
-[filter guide](../../docs/docs/user-guide/ifaces/filters.md#persistent-analytic-jacobians)
-for the registration and generation workflow.
+[filter guide](../../docs/docs/user-guide/ifaces/filters.md#stored-numeric-jacobians)
+for the calculation, storage, and generation workflow.
 
-**Second pass:** include $\partial C_D/\partial M$ from the table slopes, including the altitude dependence of Mach through $a(h)$, if transonic performance shows the frozen-coefficient Jacobian is insufficient.
+**Optional Mach sensitivity:** the compiled evaluators include the supplied body
+drag-coefficient and airbrake drag-area Mach slopes, including the altitude
+dependence of Mach through $a(h)$. Zero Mach slopes reproduce the frozen-drag-table
+approximation above; nonzero values include those derivative paths.
 
 **Apogee prediction:** forward-integrate the same dynamics from the current estimate (with the planned brake schedule) to zero vertical velocity. The controller can use this directly (if it has access, we could run this same filter on their computer too).
 

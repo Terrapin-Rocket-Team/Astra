@@ -72,13 +72,14 @@ def generate_jacobian_header(
 ) -> str:
     """Emit an inline evaluator for an already derived symbolic Jacobian.
 
-    The generated callback accepts (const Eigen::VectorXd&, Eigen::MatrixXd&,
-    void*). state_symbols names its numeric inputs; the Jacobian's column count
-    is independent, allowing a previously derived error-coordinate Jacobian to
-    be evaluated from a larger nominal state. Its output must already have the
-    generated dimensions. Parameters
-    become double fields in the context struct, in the supplied order. A model
-    with parameters requires a nonnull context. All inputs, parameters, and
+    The generated function accepts (const Eigen::VectorXd&, Eigen::MatrixXd&)
+    and, when parameters exist, a third const reference to their typed struct.
+    state_symbols names its numeric inputs; the Jacobian's column count is
+    independent, allowing a previously derived error-coordinate Jacobian to be
+    evaluated from a larger nominal state. Its output must already have the
+    generated dimensions. Parameters become double fields in the supplied
+    order. The context_name keyword is retained as the parameter struct's name;
+    no context pointer or callback is emitted. All inputs, parameters, and
     computed entries must be finite; dimensions are checked before any writes.
     """
     states = _symbols(state_symbols, "state_symbols")
@@ -123,21 +124,20 @@ def generate_jacobian_header(
         "#pragma once",
         "#include <ArduinoEigen.h>",
         "#include <cmath>",
-        'extern "C" {',
-        "#include <numx/autodiff.h>",
-        "}",
+        "#include <numx/numx_types.h>",
         "",
         f"namespace {namespace} {{",
         "",
-        f"struct {context_name} {{",
     ]
-    lines.extend(f"    double {symbol};" for symbol in parameters)
+    if parameters:
+        lines.append(f"struct {context_name} {{")
+        lines.extend(f"    double {symbol};" for symbol in parameters)
+        lines.extend(["};", ""])
+    parameter_argument = f", const {context_name} &parameters" if parameters else ""
     lines.extend(
         [
-            "};",
-            "",
             f"inline numx_status_t {function_name}(const Eigen::VectorXd &input,",
-            "                                    Eigen::MatrixXd &jacobian, void *context)",
+            f"                                    Eigen::MatrixXd &jacobian{parameter_argument})",
             "{",
             f"    if (input.size() != {len(states)} ||",
             f"        jacobian.rows() != {jacobian.rows} || jacobian.cols() != {jacobian.cols} ||",
@@ -147,14 +147,6 @@ def generate_jacobian_header(
         ]
     )
     if parameters:
-        lines.extend(
-            [
-                "    if (context == nullptr) {",
-                "        return NUMX_ERR_NULL_PTR;",
-                "    }",
-                f"    const auto &parameters = *static_cast<const {context_name} *>(context);",
-            ]
-        )
         finite_conditions = " || ".join(
             f"!std::isfinite(parameters.{symbol})" for symbol in parameters
         )
@@ -165,8 +157,6 @@ def generate_jacobian_header(
                 "    }",
             ]
         )
-    else:
-        lines.append("    (void)context;")
     for index, symbol in enumerate(states):
         if symbol in jacobian.free_symbols:
             lines.append(f"    const double {replacements[symbol]} = input({index});")

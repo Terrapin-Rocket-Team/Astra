@@ -9,24 +9,6 @@
 namespace test_extended_kalman_filter {
 
 using Filter = astra::ExtendedKalmanFilter;
-using DualVector = Filter::DualVector;
-
-struct ModelContext {
-    numx_real_t coefficient;
-    int calls = 0;
-};
-
-numx_status_t mixedModel(const DualVector &input, DualVector &output, void *context)
-{
-    auto &model = *static_cast<ModelContext *>(context);
-    ++model.calls;
-    output(0) = numx_dual_add(numx_dual_mul(input(0), input(1)),
-                              numx_dual_sin(input(0)));
-    output(1) = numx_dual_add(numx_dual_mul(numx_dual_const(model.coefficient), input(0)),
-                              numx_dual_mul(input(1), input(1)));
-    output(2) = numx_dual_const(7);
-    return NUMX_OK;
-}
 
 Eigen::MatrixXd sentinel()
 {
@@ -43,136 +25,6 @@ void assertPreserved(const Eigen::MatrixXd &value)
     TEST_ASSERT_EQUAL_DOUBLE(12, value(0, 1));
     TEST_ASSERT_EQUAL_DOUBLE(21, value(1, 0));
     TEST_ASSERT_EQUAL_DOUBLE(22, value(1, 1));
-}
-
-void assertMixedJacobian(const Eigen::MatrixXd &jacobian,
-                         const Eigen::VectorXd &point, double coefficient)
-{
-    TEST_ASSERT_EQUAL(3, jacobian.rows());
-    TEST_ASSERT_EQUAL(2, jacobian.cols());
-    TEST_ASSERT_DOUBLE_WITHIN(1e-5, point(1) + std::cos(point(0)), jacobian(0, 0));
-    TEST_ASSERT_DOUBLE_WITHIN(1e-5, point(0), jacobian(0, 1));
-    TEST_ASSERT_DOUBLE_WITHIN(1e-5, coefficient, jacobian(1, 0));
-    TEST_ASSERT_DOUBLE_WITHIN(1e-5, 2 * point(1), jacobian(1, 1));
-    TEST_ASSERT_EQUAL_DOUBLE(0, jacobian(2, 0));
-    TEST_ASSERT_EQUAL_DOUBLE(0, jacobian(2, 1));
-}
-
-void test_jacobian_rectangular_model_and_repeated_calls()
-{
-    Filter filter(3, 0, 2);
-    ModelContext context{3};
-    Eigen::VectorXd point(2);
-    point << 0.4, -0.6;
-    Eigen::MatrixXd jacobian;
-    TEST_ASSERT_EQUAL(NUMX_OK, filter.CalculateJacobian(mixedModel, point, 3, jacobian, &context));
-    assertMixedJacobian(jacobian, point, 3);
-    TEST_ASSERT_EQUAL(2, context.calls);
-
-    point << -0.8, 2.1;
-    context.coefficient = -4;
-    TEST_ASSERT_EQUAL(NUMX_OK, filter.CalculateJacobian(mixedModel, point, 3, jacobian, &context));
-    assertMixedJacobian(jacobian, point, -4);
-    TEST_ASSERT_EQUAL(4, context.calls);
-}
-
-void test_jacobian_rejects_invalid_input_without_changing_result()
-{
-    Filter filter(3, 0, 2);
-    ModelContext context{3};
-    Eigen::VectorXd point = Eigen::VectorXd::Zero(2);
-    Eigen::MatrixXd jacobian = sentinel();
-    TEST_ASSERT_EQUAL(NUMX_ERR_NULL_PTR, filter.CalculateJacobian(nullptr, point, 3, jacobian));
-    TEST_ASSERT_EQUAL(NUMX_ERR_INVALID_ARG,
-                      filter.CalculateJacobian(mixedModel, Eigen::VectorXd(), 3, jacobian, &context));
-    TEST_ASSERT_EQUAL(NUMX_ERR_INVALID_ARG,
-                      filter.CalculateJacobian(mixedModel, point, 0, jacobian, &context));
-    TEST_ASSERT_EQUAL(NUMX_ERR_INVALID_ARG,
-                      filter.CalculateJacobian(mixedModel, point, -1, jacobian, &context));
-    point(0) = std::numeric_limits<double>::quiet_NaN();
-    TEST_ASSERT_EQUAL(NUMX_ERR_INVALID_ARG,
-                      filter.CalculateJacobian(mixedModel, point, 3, jacobian, &context));
-    point(0) = std::numeric_limits<double>::infinity();
-    TEST_ASSERT_EQUAL(NUMX_ERR_INVALID_ARG,
-                      filter.CalculateJacobian(mixedModel, point, 3, jacobian, &context));
-    if (std::numeric_limits<numx_real_t>::max() < std::numeric_limits<double>::max()) {
-        point(0) = std::numeric_limits<double>::max();
-        TEST_ASSERT_EQUAL(NUMX_ERR_INVALID_ARG,
-                          filter.CalculateJacobian(mixedModel, point, 3, jacobian, &context));
-    }
-    TEST_ASSERT_EQUAL(0, context.calls);
-    assertPreserved(jacobian);
-}
-
-struct FailureContext {
-    int calls;
-    int failAt;
-};
-
-numx_status_t failingModel(const DualVector &input, DualVector &output, void *context)
-{
-    auto &failure = *static_cast<FailureContext *>(context);
-    if (++failure.calls == failure.failAt) {
-        return NUMX_ERR_SINGULAR;
-    }
-    output(0) = numx_dual_mul(input(0), input(1));
-    return NUMX_OK;
-}
-
-void test_jacobian_propagates_callback_errors_without_partial_results()
-{
-    Filter filter(1, 0, 2);
-    Eigen::VectorXd point(2);
-    point << 2, 5;
-    Eigen::MatrixXd jacobian = sentinel();
-    for (int failAt = 1; failAt <= 2; ++failAt) {
-        FailureContext context{0, failAt};
-        TEST_ASSERT_EQUAL(NUMX_ERR_SINGULAR,
-                          filter.CalculateJacobian(failingModel, point, 1, jacobian, &context));
-        TEST_ASSERT_EQUAL(failAt, context.calls);
-        assertPreserved(jacobian);
-    }
-    FailureContext success{0, 3};
-    TEST_ASSERT_EQUAL(NUMX_OK,
-                      filter.CalculateJacobian(failingModel, point, 1, jacobian, &success));
-    TEST_ASSERT_EQUAL(1, jacobian.rows());
-    TEST_ASSERT_EQUAL(2, jacobian.cols());
-    TEST_ASSERT_EQUAL_DOUBLE(5, jacobian(0, 0));
-    TEST_ASSERT_EQUAL_DOUBLE(2, jacobian(0, 1));
-}
-
-enum class MalformedOutput { WrongSize, Unwritten, NaNDerivative, InfiniteValue };
-
-numx_status_t malformedModel(const DualVector &, DualVector &output, void *context)
-{
-    const auto mode = *static_cast<MalformedOutput *>(context);
-    if (mode == MalformedOutput::WrongSize) {
-        output.resize(output.size() + 1);
-    } else {
-        output(0) = numx_dual_const(1);
-        if (mode != MalformedOutput::Unwritten) {
-            output(1) = numx_dual_const(2);
-        }
-        if (mode == MalformedOutput::NaNDerivative) {
-            output(0).du = std::numeric_limits<numx_real_t>::quiet_NaN();
-        } else if (mode == MalformedOutput::InfiniteValue) {
-            output(0).re = std::numeric_limits<numx_real_t>::infinity();
-        }
-    }
-    return NUMX_OK;
-}
-
-void test_jacobian_rejects_malformed_output_without_changing_result()
-{
-    Filter filter(2, 0, 2);
-    Eigen::VectorXd point = Eigen::VectorXd::Zero(2);
-    Eigen::MatrixXd jacobian = sentinel();
-    for (auto mode : {MalformedOutput::WrongSize, MalformedOutput::Unwritten,
-                      MalformedOutput::NaNDerivative, MalformedOutput::InfiniteValue}) {
-        TEST_ASSERT_EQUAL(NUMX_ERR_INVALID_ARG,
-                          filter.CalculateJacobian(malformedModel, point, 2, jacobian, &mode));
-        assertPreserved(jacobian);
-    }
 }
 
 void test_sensor_jacobians_predict_physical_measurement_changes()
@@ -205,27 +57,20 @@ Eigen::VectorXd navigationPoint()
     return point;
 }
 
-numx_status_t bodyVectorMeasurement(const DualVector &input, DualVector &output, void *context)
+Eigen::MatrixXd bodyVectorMeasurementJacobian(const Eigen::VectorXd &point,
+                                             const Eigen::Vector3d &field)
 {
-    const auto &field = *static_cast<const Eigen::Vector3d *>(context);
-    const auto add = numx_dual_add, sub = numx_dual_sub, mul = numx_dual_mul;
-    const auto one = numx_dual_const(1), two = numx_dual_const(2);
-    const auto w = input(6), x = input(7), y = input(8), z = input(9);
-    const numx_dual_t rotation[3][3] = {
-        {sub(one, mul(two, add(mul(y, y), mul(z, z)))),
-         mul(two, sub(mul(x, y), mul(w, z))), mul(two, add(mul(x, z), mul(w, y)))},
-        {mul(two, add(mul(x, y), mul(w, z))),
-         sub(one, mul(two, add(mul(x, x), mul(z, z)))), mul(two, sub(mul(y, z), mul(w, x)))},
-        {mul(two, sub(mul(x, z), mul(w, y))), mul(two, add(mul(y, z), mul(w, x))),
-         sub(one, mul(two, add(mul(x, x), mul(y, y))))}
-    };
-    for (int i = 0; i < 3; ++i) {
-        output(i) = numx_dual_const(0);
-        for (int j = 0; j < 3; ++j) {
-            output(i) = add(output(i), mul(rotation[j][i], numx_dual_const(field(j))));
-        }
+    Eigen::MatrixXd jacobian = Eigen::MatrixXd::Zero(3, 11);
+    const double w = point(6);
+    const Eigen::Vector3d qv = point.segment<3>(7);
+    // R(q)^T field = field - 2*w*(qv x field) + 2*qv x (qv x field).
+    jacobian.col(6) = -2 * qv.cross(field);
+    for (int j = 0; j < 3; ++j) {
+        const Eigen::Vector3d axis = Eigen::Vector3d::Unit(j);
+        jacobian.col(7 + j) = -2 * w * axis.cross(field)
+            + 2 * axis.cross(qv.cross(field)) + 2 * qv.cross(axis.cross(field));
     }
-    return NUMX_OK;
+    return jacobian;
 }
 
 Eigen::VectorXd injectNavigationError(const Eigen::VectorXd &point,
@@ -245,12 +90,12 @@ Eigen::VectorXd injectNavigationError(const Eigen::VectorXd &point,
 
 void test_navigation_measurement_jacobian_matches_right_local_rotation()
 {
-    Filter filter(3, 0, 11);
     const Eigen::VectorXd point = navigationPoint();
     Eigen::Vector3d field(0.23, -0.11, 0.41);
+    const Eigen::MatrixXd nominalJacobian = bodyVectorMeasurementJacobian(point, field);
     Eigen::MatrixXd jacobian;
     TEST_ASSERT_EQUAL(NUMX_OK,
-        filter.CalculateNavigationMeasurementJacobian(bodyVectorMeasurement, point, 3, jacobian, &field));
+        Filter::ConvertNavigationMeasurementJacobian(nominalJacobian, point, jacobian));
     TEST_ASSERT_EQUAL(3, jacobian.rows());
     TEST_ASSERT_EQUAL(10, jacobian.cols());
     const double step = 1e-5;
@@ -270,23 +115,18 @@ void test_navigation_measurement_jacobian_matches_right_local_rotation()
     }
 }
 
-numx_status_t coupledNavigationMeasurement(const DualVector &input, DualVector &output, void *)
-{
-    output(0) = numx_dual_mul(numx_dual_const(7), input(10));
-    for (int i = 0; i < 6; ++i) {
-        output(0) = numx_dual_add(output(0), numx_dual_mul(numx_dual_const(i + 1), input(i)));
-    }
-    output(1) = numx_dual_add(numx_dual_mul(input(10), input(3)), numx_dual_mul(input(2), input(2)));
-    return NUMX_OK;
-}
-
 void test_navigation_measurement_jacobian_maps_translation_and_drag_coordinates()
 {
-    Filter filter(2, 0, 11);
     const Eigen::VectorXd point = navigationPoint();
+    Eigen::MatrixXd nominalJacobian = Eigen::MatrixXd::Zero(2, 11);
+    nominalJacobian.block<1, 6>(0, 0) << 1, 2, 3, 4, 5, 6;
+    nominalJacobian(0, 10) = 7;
+    nominalJacobian(1, 2) = 2 * point(2);
+    nominalJacobian(1, 3) = point(10);
+    nominalJacobian(1, 10) = point(3);
     Eigen::MatrixXd jacobian;
     TEST_ASSERT_EQUAL(NUMX_OK,
-        filter.CalculateNavigationMeasurementJacobian(coupledNavigationMeasurement, point, 2, jacobian));
+        Filter::ConvertNavigationMeasurementJacobian(nominalJacobian, point, jacobian));
     Eigen::Matrix<double, 2, 10> expected = Eigen::Matrix<double, 2, 10>::Zero();
     expected.block<1, 6>(0, 0) << 1, 2, 3, 4, 5, 6;
     expected(0, 9) = 7;
@@ -302,35 +142,29 @@ void test_navigation_measurement_jacobian_maps_translation_and_drag_coordinates(
 
 void test_navigation_measurement_jacobian_preserves_result_on_failure()
 {
-    Filter filter(1, 0, 11);
     const Eigen::VectorXd point = navigationPoint();
+    const Eigen::MatrixXd nominalJacobian = Eigen::MatrixXd::Zero(1, 11);
     Eigen::MatrixXd jacobian = sentinel();
-    TEST_ASSERT_EQUAL(NUMX_ERR_INVALID_ARG,
-        filter.CalculateNavigationMeasurementJacobian(failingModel, point.head(10), 1, jacobian));
+    TEST_ASSERT_EQUAL(NUMX_ERR_INVALID_ARG, Filter::ConvertNavigationMeasurementJacobian(
+        nominalJacobian, point.head(10), jacobian));
     assertPreserved(jacobian);
     Eigen::VectorXd invalid = point;
     invalid.segment<4>(6) *= 2;
     TEST_ASSERT_EQUAL(NUMX_ERR_INVALID_ARG,
-        filter.CalculateNavigationMeasurementJacobian(failingModel, invalid, 1, jacobian));
+        Filter::ConvertNavigationMeasurementJacobian(nominalJacobian, invalid, jacobian));
     assertPreserved(jacobian);
     invalid = point;
     invalid(6) = std::numeric_limits<double>::quiet_NaN();
     TEST_ASSERT_EQUAL(NUMX_ERR_INVALID_ARG,
-        filter.CalculateNavigationMeasurementJacobian(failingModel, invalid, 1, jacobian));
+        Filter::ConvertNavigationMeasurementJacobian(nominalJacobian, invalid, jacobian));
     assertPreserved(jacobian);
-    FailureContext failure{0, 2};
-    TEST_ASSERT_EQUAL(NUMX_ERR_SINGULAR,
-        filter.CalculateNavigationMeasurementJacobian(failingModel, point, 1, jacobian, &failure));
-    TEST_ASSERT_EQUAL(2, failure.calls);
+    TEST_ASSERT_EQUAL(NUMX_ERR_INVALID_ARG, Filter::ConvertNavigationMeasurementJacobian(
+        Eigen::MatrixXd::Zero(1, 10), point, jacobian));
     assertPreserved(jacobian);
 }
 
 void run_test_extended_kalman_filter_tests()
 {
-    RUN_TEST(test_jacobian_rectangular_model_and_repeated_calls);
-    RUN_TEST(test_jacobian_rejects_invalid_input_without_changing_result);
-    RUN_TEST(test_jacobian_propagates_callback_errors_without_partial_results);
-    RUN_TEST(test_jacobian_rejects_malformed_output_without_changing_result);
     RUN_TEST(test_sensor_jacobians_predict_physical_measurement_changes);
     RUN_TEST(test_navigation_measurement_jacobian_matches_right_local_rotation);
     RUN_TEST(test_navigation_measurement_jacobian_maps_translation_and_drag_coordinates);

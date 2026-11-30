@@ -10,7 +10,7 @@ replacement for the source.
 
 - Created: **2026-10-06** (America/New_York).
 - Created by: Divyansh Srivastava
-- Last updated: **2026-11-25**.
+- Last updated: **2026-11-30**.
 - Last updated by: OpenAI Codex (AI agent).
 - Initial review: library version **0.2.1**, repository commit **9664ffe**.
 
@@ -31,6 +31,8 @@ affected sections and record that update in the same change.
 | 2026-11-25 | OpenAI Codex (AI agent) | Documented persistent analytic dynamics/measurement Jacobian evaluators and offline SymPy derivation, including the generated upward-coast example and separate nominal/error dimensions. |
 | 2026-11-25 | OpenAI Codex (AI agent) | Removed the added Jacobian tests and generated coast demonstration at the user's request; retained the evaluator implementation and reusable symbolic-generation tool. |
 | 2026-11-25 | OpenAI Codex (AI agent) | Updated the physics proposal to use body +Z along the rocket's longitudinal axis toward the nose; documented the matching thrust rotation and sensor-frame convention. |
+| 2026-11-30 | OpenAI Codex (AI agent) | Replaced EKF function-pointer and automatic-differentiation APIs with numeric A/H setters, direct symbolic-generated function calls, and conversion of supplied nominal sensor Jacobians into error coordinates. |
+| 2026-11-30 | OpenAI Codex (AI agent) | Added compiled navigation dynamics and accelerometer Jacobian evaluators, current physics inputs and gradients, and fixed barometer/GPS evaluator wrappers without callbacks. |
 
 ## What Astra is and how it reaches the flight computer
 
@@ -76,7 +78,7 @@ APIs here and mission-specific changes in the appropriate downstream project.
 | [src/Sensors/HW](src/Sensors/HW) | Hardware wrappers for BMI088/BNO055 IMUs; ADXL375/H3LIS331DL accelerometers; BMP390/DPS368/LPS22DF/MS5611 barometers; LIS3MDL/MLX90393/MMC5603NJ magnetometers; MAX_M10S/SAM_M10Q GPS. |
 | [src/Sensors/HITL](src/Sensors/HITL) | Simulated typed sensors and the shared `HITLSensorBuffer`; the same interfaces feed the estimator in simulation. |
 | [src/State](src/State) | Math-based `State` estimator and ready-to-use `DefaultState`. |
-| [src/Filters](src/Filters) | `Mahony.h` attitude estimator; `LinearKalmanFilter` abstraction; `DefaultKalmanFilter` position/velocity model; experimental `ExtendedKalmanFilter` scaffold and numx Jacobian helper. |
+| [src/Filters](src/Filters) | `Mahony.h` attitude estimator; `LinearKalmanFilter` abstraction; `DefaultKalmanFilter` position/velocity model; experimental `ExtendedKalmanFilter` scaffold with analytic navigation Jacobians, numeric storage, and sensor measurement mappings. |
 | [src/Math](src/Math) | Fixed-size `Vector<N>`, `Quaternion`, and dynamically allocated `Matrix` with copy/move support and matrix operations. Preserve embedded third-party license notices. |
 | [src/RecordData](src/RecordData) | `DataReporter`/`SimpleDataReporter`, `DataLogger`, `EventLogger`, `ILogSink` implementations, storage interfaces/backends, and active `Retrieval/FileReader.h`. |
 | [src/Communication](src/Communication) | `SerialMessageRouter`: buffered text routing across Arduino `Stream` interfaces. |
@@ -245,29 +247,47 @@ in the downstream mission layer. For a custom Kalman model, implement the
 in mind.
 
 `ExtendedKalmanFilter` is an experimental scaffold, not connected to `State`.
-Its constructor, analytic Jacobian evaluators, AD helper, and measurement-mapping helpers are implemented;
-`Init`, `Predict`, `Update`, and `UpdateEKF` remain declarations. The Jacobian helper uses numx dual
-numbers and requires a callback written with `numx_dual_*` operations. Its
-optional context holds fixed inputs/time; it returns a status and leaves the
-output matrix unchanged on failure. Dimensions follow the callback, so quaternion
-models must supply the chosen attitude-error coordinates before using the result
-with `P`. numx defaults to float precision even though the output is `MatrixXd`.
+Its constructor, compiled analytic Jacobian evaluators, numeric setters, and
+measurement-mapping helpers are implemented; `Init`, `Predict`, `Update`, and
+`UpdateEKF` remain declarations. `EvaluateDynamicsJacobian(nominalState, inputs)`
+evaluates the proposal's continuous error-dynamics formulas and saves `A`.
+`EvaluateAccelerometerJacobian(nominalState, inputs)` evaluates the specific-force
+measurement formulas and saves `H`. `EvaluateBarometerJacobian()` and
+`EvaluateGPSHorizontalJacobian()` save their fixed measurement mappings.
+These are normal function calls with no callbacks or stored contexts; their
+formulas live in compiled code and only their numeric results are stored.
+Invoke them again when nominal state, time, controls, or model parameters change.
 
-For prederived formulas, register a plain-double callback once with
-`SetDynamicsJacobianEvaluator` or `SetMeasurementJacobianEvaluator`, specifying
-the error dimension separately from the constructor's nominal `stateSize`.
-`UpdateDynamicsJacobian` and `UpdateMeasurementJacobian` evaluate the registered
-formulas at the supplied nominal state and save the numerical results in `A` and
-`H`; const-reference getters expose those fields. Configuration fills the matrix
-with NaNs until its first successful update. Updates validate shape, completeness,
-and finite values and leave the previous matrix unchanged on failure. Context
-pointers are borrowed and must outlive use; refresh time/controls/parameters before
-evaluation. `EvaluateJacobian` provides the same checked evaluation into a caller's
-matrix. These callbacks must already return derivatives in the covariance's error
-coordinates, including the continuous attitude-error dynamics for `A`.
+The navigation evaluators require nominal `stateSize` 11 and use 10 right-local
+error coordinates. `NavigationModelInputs` carries the current mass, thrust,
+atmosphere, body drag coefficient/reference area, combined airbrake drag area,
+wind in ENU, and calibrated body gyro rates. The application supplies table and
+atmosphere values at the current estimated altitude/Mach and control setting;
+the evaluators do not implement those tables. Altitude gradients and Mach slopes
+carry their state dependence into the formulas; leaving a supplied slope zero
+freezes that dependency during differentiation. They assume constant gravity,
+state-independent wind, and fixed controls while taking each partial derivative.
+For accelerometer H, thrust cancels in body coordinates and attitude sensitivity
+comes from the rotated drag force. At zero airspeed, drag derivatives are zero.
+
+For other models, call ordinary calculation functions and pass their numeric
+results to `SetDynamicsJacobian` and `SetMeasurementJacobian`. Const-reference
+getters expose the saved `A` and `H`. The former function-pointer and AD helpers
+have been removed.
+
+`A` must be a positive-size square matrix in continuous error coordinates.
+`H` has `measurementSize` rows (3 for accelerometer, 1 for barometer, 2 for GPS),
+and both matrices must use the same error-column
+count once stored. This count is separate from the constructor's nominal
+`stateSize`. Invalid dimensions or nonfinite values return a numx status code and
+leave the saved matrix unchanged. The matrices are empty until successfully set.
+Supply the covariance's error-coordinate Jacobians, including the continuous
+attitude-error dynamics for `A`.
 
 `tools/generate_ekf_jacobian.py` derives Euclidean Jacobian expressions offline with
-SymPy and emits a compiled C++ evaluator. Its optional host dependencies are in
+SymPy and emits an ordinary C++ function with typed parameters. Call that function
+directly to fill a matrix variable, then pass the result to the filter's setter.
+Its optional host dependencies are in
 `tools/requirements-jacobian.txt`; firmware does not run symbolic algebra.
 Supply the model's symbolic equations to derive the appropriate Jacobian and
 regenerate its evaluator whenever those source equations change. The full rocket
@@ -277,11 +297,12 @@ The navigation measurement helpers assume nominal `[p_ENU, v_ENU, q_wxyz, c]`
 (11 components) and errors `[dp_ENU, dv_ENU, dtheta_body, dc]` (10 components),
 with right-local quaternion errors. Baro and GPS helpers select relative Up
 position and horizontal East/North position respectively. For nonlinear sensor
-callbacks, `CalculateNavigationMeasurementJacobian` differentiates the nominal
-model and maps its quaternion columns into attitude-error columns. This is a
+models, `ConvertNavigationMeasurementJacobian` takes an already calculated
+measurement Jacobian with 11 nominal columns and maps its quaternion columns
+into 10 error-coordinate columns. It performs no differentiation. This is a
 measurement mapping, not a continuous dynamics-Jacobian conversion. Gyro remains
-a prediction input; accelerometer and any future direct magnetometer updates
-need their nonlinear measurement models. No process-noise mapping is supplied.
+a prediction input; any future direct magnetometer update needs its own nonlinear
+measurement model. No process-noise mapping is supplied.
 
 The experimental physics proposal in `src/Filters/EKF.md` defines body +Z along
 the rocket's longitudinal axis toward the nose. Its thrust direction in the
@@ -414,8 +435,8 @@ to avoid PlatformIO archive/cache contention.
 
 Hardware drivers depend on external sensor libraries listed in both manifests.
 Many versions are unpinned; explicit references include MS5611 `#0.4.1`,
-ArduinoEigen `^0.3.2`, numx `^0.1.0`, and Astra-Support `#main`. numx C headers
-need C linkage when included by the C++ EKF. The Teensy environment uses soft
+ArduinoEigen `^0.3.2`, numx `^0.1.0`, and Astra-Support `#main`. The EKF uses numx's
+status codes for matrix validation. The Teensy environment uses soft
 library compatibility checks because numx's platform metadata omits Teensy;
 framework checks remain enabled. Avoid platform-only includes
 leaking into native paths; preserve the platform guards around storage and
