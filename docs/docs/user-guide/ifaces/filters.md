@@ -58,11 +58,92 @@ State state(&kf, &ahrs);
 
 ## ExtendedKalmanFilter Jacobians
 
-`ExtendedKalmanFilter` is an experimental scaffold. Compiled navigation Jacobian
-evaluators, numeric Jacobian storage, and measurement-mapping helpers are
-implemented. `Init()`, `Predict()`, `Update()`, and `UpdateEKF()` remain
-declarations awaiting implementation; the scaffold is not connected to `State`
-or `DefaultState`.
+`ExtendedKalmanFilter` is an experimental navigation EKF with initialization,
+discrete interval prediction, and measurement correction. It uses 11 nominal
+components `[p_ENU(3), v_ENU(3), q_wxyz(4), c]` and 10 right-local error
+components `[dp_ENU(3), dv_ENU(3), dtheta_body(3), dc]`. It remains separate
+from `State` and `DefaultState`; applications call it directly.
+
+### Initialize, Predict, and Correct
+
+Construct the filter with nominal `stateSize = 11`. Initialize it with
+`Init(x0, P0, effectiveQc)`: `x0` contains the nominal state and a finite,
+nonzero body-to-ENU quaternion, which initialization normalizes. `P0` and
+`effectiveQc` are 10-by-10 matrices in error coordinates. `effectiveQc` is the
+continuous process-noise intensity already
+mapped into those coordinates, `L * Qc * L.transpose()`. The legacy
+six-matrix `Init(x0, P0, A, H, R, effectiveQc)` is also implemented and uses
+the same continuous-noise convention. Three-matrix initialization clears saved
+`A`, `H`, `R`, and `K`, resets `F` to identity, and resets `Qd` to zero. The
+six-matrix overload also saves its supplied `A`, `H`, and `R`, setting active
+`measurementSize` from the rows of `H`.
+
+`Predict(dt, inputs)` requires a positive interval in seconds and current
+`NavigationModelInputs`. It uses RK4 to advance the nonlinear nominal state,
+interval STM, and accumulated process covariance together:
+
+$$
+\dot\Phi=A\Phi,\qquad
+\dot Q_d=AQ_d+Q_dA^\top+Q_{c,\mathrm{effective}},
+\qquad \Phi(0)=I,\quad Q_d(0)=0.
+$$
+
+It then applies the discrete covariance prediction exactly once:
+`P = F * P * F.transpose() + Qd`, where `F` is the interval STM. It does not
+also integrate `P`. The getters `GetState()`, `GetCovariance()`,
+`GetStateTransitionMatrix()`, and `GetDiscreteProcessCovariance()` expose the
+saved results by const reference. The saved `A` is the continuous Jacobian at
+the prediction endpoint, not the interval transition `F`.
+
+Mass, thrust, wind, and body rates are held constant for each prediction call.
+At RK4 stages, atmosphere and drag values are reconstructed locally about the
+starting state using the supplied altitude gradients and Mach slopes. Refresh
+the full input values from your tables before each small prediction interval;
+this local model does not query the original tables inside RK4.
+
+```cpp
+using EKF = astra::ExtendedKalmanFilter;
+EKF filter(3, 0, 11);
+
+// The application supplies x0, P0, effectiveQc, and current model/sensor data.
+if (filter.Init(x0, P0, effectiveQc) != NUMX_OK) return;
+// In the application loop, once initialized:
+if (filter.Predict(dt, predictionInputs) != NUMX_OK) return;
+if (filter.UpdateBarometer(relativeAltitude, altitudeVariance) != NUMX_OK) return;
+
+const Eigen::VectorXd& nominalState = filter.GetState();
+const Eigen::MatrixXd& covariance = filter.GetCovariance();
+```
+
+The sensor wrappers `UpdateBarometer(relativeAltitude, variance)`,
+`UpdateGPSHorizontal(localEN, covariance2x2)`, and
+`UpdateAccelerometer(specificForceBody, inputs, covariance3x3)` evaluate their
+predicted measurements and Jacobians from the current state. Refresh the
+accelerometer's model inputs at that state. A successful correction changes
+the active `measurementSize`, `H`, and `R` to that sensor's dimensions, so one
+filter can process all three sensors. Barometric input is relative Up altitude
+in metres; GPS input is local East/North position in metres, not latitude and
+longitude. Accelerometer input is body-frame specific force in m/s².
+
+For another sensor, use
+`UpdateEKF(z, predictedMeasurement, H_error, Rd)`. Supply `h(x)` evaluated at
+the same current predicted nominal state as `H_error`; the Jacobian has 10
+columns, and `Rd` is the per-sample measurement covariance. For a linear
+measurement of nominal coordinates, `Update(z, C_nominal, Rd)` accepts a matrix
+with 11 columns and converts its Jacobian into error coordinates.
+
+Correction solves the innovation system with LDLT, applies Joseph-form
+covariance correction, and injects the attitude correction by right quaternion
+multiplication. It normalizes the quaternion and transforms the full covariance
+using the right SO(3) reset Jacobian. Invalid inputs or an unsuccessful update
+return a numx status code and leave the previous state and covariance intact.
+
+Pass existing per-sample sensor covariances directly. If a sensor reading instead
+averages continuous white noise of intensity `V` over a known window, call
+`DiscretizeMeasurementNoise(V, averagingInterval, Rd)` to obtain
+`Rd = V / averagingInterval`. The averaging window is not automatically the
+prediction interval; the filter does not divide every measurement covariance
+by `dt`.
 
 ### Evaluate Navigation Jacobians
 
@@ -80,9 +161,9 @@ right-local: `q_true = q_est * Exp(dtheta_body)`.
 
 The compiled physics assume thrust along **body +Z**, drag opposite air-relative
 velocity, and a scalar correction `c` multiplying the body drag coefficient.
-They account for the supplied altitude and Mach sensitivities. The evaluators
-do not implement state propagation, an attitude-bias model, process-noise
-selection, or a complete navigation filter.
+They account for the supplied altitude and Mach sensitivities. Bias estimation,
+magnetometer fusion, noise tuning, and application-level integration remain
+outside this model.
 
 Populate `ExtendedKalmanFilter::NavigationModelInputs` from your application's
 current thrust/mass schedule, atmosphere model, drag tables, brake position,
@@ -102,36 +183,19 @@ coefficients or lookup data. Zero altitude gradients and Mach slopes freeze
 those dependencies in the local Jacobian. Even in that approximation, refresh
 the atmosphere and coefficient values using the current state before each call.
 
-```cpp
-#include <Filters/ExtendedKalmanFilter.h>
-
-using EKF = astra::ExtendedKalmanFilter;
-EKF filter(3, 0, 11); // Three accelerometer measurements; 11 nominal components.
-
-// The application supplies its current nominal state and evaluated model inputs.
-void refreshJacobians(const Eigen::VectorXd& nominalState,
-                      const EKF::NavigationModelInputs& inputs) {
-    if (filter.EvaluateDynamicsJacobian(nominalState, inputs) != NUMX_OK) return;
-    if (filter.EvaluateAccelerometerJacobian(nominalState, inputs) != NUMX_OK) return;
-
-    const Eigen::MatrixXd& A = filter.GetDynamicsJacobian(); // 10 by 10
-    const Eigen::MatrixXd& H = filter.GetMeasurementJacobian(); // 3 by 10
-    // Use A in covariance prediction and H in accelerometer correction.
-}
-```
-
-Call `EvaluateDynamicsJacobian()` at the current nominal state for each
-prediction or covariance integration stage. Call
-`EvaluateAccelerometerJacobian()` at the measurement-time predicted state before
-an accelerometer correction. The example groups the calls only to show their
-inputs and stored results; they need not share a sensor cadence.
+For standalone calculations, `EvaluateDynamicsJacobian(nominalState, inputs)`
+evaluates and saves `A`, and
+`EvaluateAccelerometerJacobian(nominalState, inputs)` evaluates and saves `H`.
+The predictor and sensor wrappers perform the necessary evaluations internally;
+an application need not call these helpers before each `Predict` or correction.
 
 `EvaluateAccelerometerJacobian()` evaluates the body-frame specific-force
 measurement Jacobian. `EvaluateBarometerJacobian()` saves the fixed 1-by-10
 relative-Up selector in `H`, and `EvaluateGPSHorizontalJacobian()` saves the
-fixed 2-by-10 East/North selector. The constructor's `measurementSize` must
-match the chosen sensor's row count: 3 for accelerometer, 1 for barometer, or
-2 for horizontal GPS. Each evaluator updates the one stored `H` field.
+fixed 2-by-10 East/North selector. These standalone evaluators require the active
+`measurementSize` to match the sensor's row count: 3 for accelerometer, 1 for
+barometer, or 2 for horizontal GPS. The correction wrappers can switch sensor
+sizes directly. Each successful evaluation updates the one stored `H` field.
 
 The state-dependent evaluators require a finite 11-component nominal state with
 a unit quaternion and finite model inputs. `mass` and `soundSpeed` must be
@@ -148,15 +212,16 @@ matrices to `SetDynamicsJacobian(A)` and `SetMeasurementJacobian(H)`. These
 optional setters copy the numeric entries into the same `A` and `H` fields used
 by the built-in evaluators.
 `GetDynamicsJacobian()` and `GetMeasurementJacobian()` return const references
-to the stored matrices. The filter stores no function pointers or parameter
-objects.
+to the stored matrices. The filter stores no function pointers and does not
+retain a `NavigationModelInputs` object between calls.
 
 `A` must be a nonempty square matrix in error coordinates. `H` must have
 `measurementSize` rows and a positive column count. When both are stored, their
 error dimensions must agree: `H.cols() == A.rows()`. Both setters require a
 positive constructor `stateSize`, reject nonfinite entries or invalid shapes,
-and leave the last saved matrix unchanged on failure. The matrices start empty;
-check for `NUMX_OK` before using a newly supplied result.
+and leave the last saved matrix unchanged on failure. Once initialized, both
+Jacobians must also match the 10-dimensional covariance. Check for `NUMX_OK`
+before using a newly supplied result.
 
 The constructor's `stateSize` describes the **nominal state**. Covariance and
 Jacobian dimensions follow the **error state**, which can have fewer components:
@@ -225,7 +290,8 @@ state derivative; include the interpolation law or its derivative when that
 sensitivity is required. Regenerate and rebuild when the equations change.
 SymPy is a development dependency only; generated firmware needs no Python or
 symbolic machinery. Supply the error-dynamics and sensor formulas for custom
-models; the built-in evaluators above do not provide a full state propagator.
+models; generating their Jacobians does not replace the built-in predictor's
+navigation physics with another model.
 
 ### Sensor Measurement Mappings
 
@@ -266,8 +332,9 @@ Skip this conversion when the sensor function already returns `H` directly in
 the 10 error coordinates.
 
 This conversion is for measurement Jacobians; continuous error-dynamics
-Jacobians require their own derivation. These helpers do not initialize or wire
-the filter into `State`, enable new sensor fusion, or choose numerical Q/R values.
+Jacobians require their own derivation. These mapping helpers do not initialize
+or wire the filter into `State`, select sensor updates, or choose numerical Q/R
+values.
 
 ---
 

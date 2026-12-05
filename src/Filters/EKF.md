@@ -149,7 +149,11 @@ $$
 h_{\text{meas}} = h + n_h
 $$
 
-Static port pressure errors through transonic flight are not modeled, so for now the filter ignores barometer measurements in the transonic window (Mach bounds TBD). The physics model and accelerometer carry the altitude and velocity estimates through that window, and baro updates resume once the vehicle is back in the subsonic range.
+Static port pressure errors through transonic flight are not modeled. The
+proposal calls for the application to skip barometer updates in a transonic
+window (Mach bounds TBD), using prediction and accelerometer corrections during
+that interval and resuming barometer updates afterward. `UpdateBarometer()`
+itself does not apply this gating.
 
 **GPS** (if used): unchanged from the current filter.
 
@@ -165,9 +169,37 @@ Static fire data defines the nominal thrust curve, but flight motors vary (grain
 
 The model is nonlinear, so the filter becomes an EKF (a UKF is an option if hand-derived Jacobians become a burden).
 
-**State propagation:** RK4 (or sub-stepped Euler) on the full nonlinear equations at the filter rate. (Claude suggestion, haven't looked into)
+**State propagation:** `Predict(dt, inputs)` advances the nonlinear nominal
+navigation state with RK4 over an explicit positive interval in seconds. It is
+implemented as a discrete interval predictor, separate from `State` and
+`DefaultState`; applications must call it directly.
 
-**Covariance propagation:** Use the dynamics Jacobian $A = \partial \dot{x}/\partial x$, consistent with the notation in the hybrid EKF notes below. For a sufficiently small interval, the first-order transition is $\Phi_k \approx I + A(t_k)\Delta t$. The drag-related blocks below hold wind fixed and ignore the Mach dependence of both drag coefficients during differentiation; the nonlinear mean propagation still uses the Mach-dependent tables. These blocks apply when $\|\mathbf{v}_r\| > 0$:
+**Covariance propagation:** the implemented predictor integrates the interval
+STM and accumulated process covariance alongside the nominal state:
+
+$$
+\begin{aligned}
+\dot\Phi &= A\Phi, & \Phi(t_k)&=I, \\
+\dot Q_d &= A Q_d+Q_d A^\top+Q_{c,\mathrm{effective}}, & Q_d(t_k)&=0, \\
+F_k &= \Phi(t_{k+1}), & P_{k+1}^-&=F_kP_k^+F_k^\top+Q_{d,k}.
+\end{aligned}
+$$
+
+`Init(x0, P0, effectiveQc)` takes the 11-component nominal state, a 10-by-10
+error covariance, and continuous intensity already mapped into error coordinates
+($Q_{c,\mathrm{effective}}=LQ_cL^\top$). The six-matrix legacy `Init` overload
+uses the same convention. Prediction applies the discrete covariance equation
+once; it does not also integrate $\dot P$. The saved endpoint `A` is distinct
+from interval `F`, available through `GetStateTransitionMatrix()`; accumulated
+noise is available through `GetDiscreteProcessCovariance()`.
+
+The dynamics Jacobian $A = \partial \dot{x}/\partial x$ uses the notation in the
+conceptual hybrid notes below. For sufficiently small intervals,
+$\Phi_k \approx I + A(t_k)\Delta t$ is a first-order alternative, not the
+implemented STM integration. The drag-related blocks below hold wind fixed and
+ignore the Mach dependence of both drag coefficients during differentiation;
+optional supplied slopes add those dependencies in the implementation. These
+blocks apply when $\|\mathbf{v}_r\| > 0$:
 
 $$
 \begin{aligned}
@@ -198,20 +230,55 @@ and its Mach slope, reference area, combined airbrake drag area and its Mach
 slope, wind in ENU, and body gyro rates. Lookup values and gradients must be
 evaluated at the current estimated altitude/Mach and airbrake setting. Controls
 and wind are held fixed while differentiating, and gravity is constant.
+Within a prediction call, mass, thrust, wind, and gyro rates remain fixed;
+atmosphere and drag values at RK4 stages are reconstructed locally from the
+starting state's values, altitude gradients, and Mach slopes. Refresh the full
+input values from your tables at each small prediction step. There is no new
+lookup callback inside the predictor.
 
 The accelerometer model simplifies to $(T/m)\mathbf{e}_z+R(q)^\top\mathbf{a}_d$:
 thrust cancels out of its attitude derivative in body coordinates. Its `H`
 therefore uses rotated drag derivatives and the right-local attitude sensitivity
 of that rotated drag. The fixed `EvaluateBarometerJacobian()` and
 `EvaluateGPSHorizontalJacobian()` wrappers save their corresponding `H` mappings.
-The configured `measurementSize` must match the selected sensor's row count.
+These standalone evaluators require active `measurementSize` to match the
+selected sensor's row count. The correction wrappers below handle changing
+sensor dimensions on the same filter instance.
 
 Call the evaluators again as state or inputs change, then read the saved matrices
 through `GetDynamicsJacobian()` and `GetMeasurementJacobian()`. Numeric setters
 remain available for other models. No function pointers or symbolic expressions
 are stored onboard; check each returned status because invalid input leaves the
-last saved matrix intact. These helpers do not implement the prediction or
-measurement-correction loop.
+last saved matrix intact. The predictor and correction wrappers perform their
+required evaluations internally.
+
+**Measurement correction (implemented):**
+`UpdateEKF(z, predictedMeasurement, H_error, Rd)` accepts $h(\hat x^-)$ and its
+10-column error Jacobian evaluated at the same current nominal state.
+`Update(z, C_nominal, Rd)` handles a linear measurement of the 11 nominal
+components and converts its Jacobian into error coordinates. Correction solves
+the innovation system with LDLT, applies Joseph-form covariance correction,
+injects the right-local attitude correction by quaternion multiplication, and
+normalizes the quaternion. It then transforms the full covariance with the
+right SO(3) reset Jacobian.
+
+`UpdateBarometer(relativeAltitude, variance)`,
+`UpdateGPSHorizontal(localEN, covariance2x2)`, and
+`UpdateAccelerometer(specificForceBody, inputs, covariance3x3)` supply the
+corresponding predicted measurements and Jacobians. A successful sensor update
+switches the active `measurementSize`, `H`, and `R` to that sensor's dimensions.
+Supply accelerometer model inputs at the current predicted/corrected state.
+Invalid inputs and unsuccessful calculations return a status without committing
+the candidate state and covariance. `GetState()` and `GetCovariance()` expose
+the saved estimates.
+
+`Rd` is the covariance of an individual sensor reading. If that reading is an
+average of continuous white noise with intensity $V$, the optional
+`DiscretizeMeasurementNoise(V, averagingInterval, Rd)` helper computes
+$R_d=V/\Delta t_{\mathrm{average}}$. Use the actual averaging window; an existing
+per-sample covariance is passed directly and is not divided by prediction `dt`.
+The implementation does not add bias states, magnetometer fusion, pad constraints,
+transonic gating, or automatic integration with `State`.
 
 `tools/generate_ekf_jacobian.py` provides offline symbolic derivation with SymPy
 from supplied model equations. It does not implement the full rocket dynamics or
@@ -271,9 +338,12 @@ approximation above; nonzero values include those derivative paths.
 
 ## 9. Implementation Plan
 
+The core prediction and correction loop is implemented. The following simulation,
+tuning, replay, and hardware work remains a validation plan.
+
 1. Build lookup tables (body $C_D$, airbrake $C_D A$, thrust, mass) and the ISA model.
-2. Implement nonlinear propagation and verify against OpenRocket with zero noise.
-3. Implement EKF covariance propagation and measurement models; unit test Jacobians against finite differences.
+2. Validate the implemented nonlinear propagation against OpenRocket with zero noise.
+3. Validate covariance propagation and measurement models, including Jacobian comparisons against finite differences.
 4. Run the simulation comparison (Section 7, steps 1–3) and tune.
 5. Replay flight logs.
 6. Port to flight software and run HIL.
@@ -284,6 +354,12 @@ approximation above; nonzero values include those derivative paths.
 - Team static fire data — TBD
 
 # Hybrid EKF — Study Notes and Pseudocode
+
+These sections describe conceptual continuous/discrete alternatives. The selected
+implementation above produces a discrete interval state, STM, and process
+covariance, then applies the discrete covariance prediction once. It uses the
+STM-based equations here internally; direct $\dot P$ integration below is an
+alternative and is not also performed by `Predict`.
 
 ## 1. LTI vs. LTV Systems
 
@@ -560,7 +636,7 @@ For our nonlinear rocket, ground precomputation would store interval STMs $\bar{
 
 **If we precompute only the covariance transitions, the nonlinear state prediction still runs onboard:**
 
-| EKF calculation | Ground-precomputed covariance transitions | Our onboard direct-integration approach |
+| EKF calculation | Ground-precomputed covariance transitions | Alternative onboard direct covariance integration |
 | --- | --- | --- |
 | State prediction | Integrate $\dot{\hat{x}}=f(\hat{x},u,0,t)$ from the latest corrected estimate. | Integrate the same nonlinear equations from the latest corrected estimate. |
 | Covariance prediction | Use $P_{k+1}^{-}=\bar{\Phi}_k P_k^{+}\bar{\Phi}_k^{\top}+\bar{Q}_{d,k}$. | Integrate $\dot{P}=AP+PA^{\top}+LQ_cL^{\top}$, evaluating $A$ and $L$ along the predicted trajectory. |
@@ -589,9 +665,20 @@ For $\beta=0.001\,\mathrm{m}^{-1}$ and $c=1$, a reference speed of $100\,\mathrm
 
 **How the estimates can diverge:** an inaccurate transition or noise accumulation can make $P^{-}$ too small or too large. Since $P^{-}$ enters the innovation covariance and Kalman gain, underestimated uncertainty can weaken useful measurement corrections, while overestimated uncertainty can overweight noisy readings. Those different corrections change the next starting state, so estimates can separate even when both methods still integrate the nonlinear mean onboard. Replacing the mean prediction with the fixed-reference approximation adds another source of prediction error. Repeated errors can produce growing state error or a covariance that understates the actual error; divergence is possible, not inevitable. The sensor covariance $R$ is still selected for each update and is not propagated by the STM.
 
-Our onboard approach follows the latest corrected state, including the current estimate of $c$, but still needs accurate physics, suitable noise tuning, and an integration timestep that meets accuracy and loop-time requirements. It also requires repeated model/Jacobian evaluations and temporary buffers. Precomputation is not inherently less accurate: for a genuinely known LTV system, exact interval STMs remain valid across initial-state changes; the additional concern here is linearizing our nonlinear rocket around a different reference flight.
+Both onboard STM integration and the direct covariance integration alternative
+follow the latest corrected state, including the current estimate of $c$. They
+still need accurate physics, suitable noise tuning, and an integration timestep
+that meets accuracy and loop-time requirements. Both require repeated
+model/Jacobian evaluations and temporary buffers. Precomputation is not
+inherently less accurate: for a genuinely known LTV system, exact interval STMs
+remain valid across initial-state changes; the additional concern here is
+linearizing our nonlinear rocket around a different reference flight.
 
 ## Discrete-Time EKF Option
+
+The current `Predict(dt, inputs)` implementation supplies this interval workflow
+by RK4 state/STM/noise integration. The equations below explain the general
+discrete formulation and retain the same right-local error-coordinate convention.
 
 A discrete-time EKF can replace prediction steps 6–8 once we discretize our continuous dynamics over $\Delta t$. First construct a nonlinear next-state function $f_{d,k}$ from the continuous rate equations with zero process noise; this function may perform numerical integration such as RK4. In Euclidean state coordinates, prediction becomes:
 

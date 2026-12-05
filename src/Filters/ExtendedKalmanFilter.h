@@ -33,28 +33,57 @@ public:
     ExtendedKalmanFilter(int measurementSize, int controlSize, int stateSize);
     virtual ~ExtendedKalmanFilter() = default;
 
-    /**
-     * Initialize the state, covariance, Jacobians, and noise covariances.
-     * @param A_in Continuous-time dynamics Jacobian.
-     * @param Q_in Continuous-time process-noise intensity Q_c.
-     */
-    void Init(Eigen::VectorXd &x_in, Eigen::MatrixXd &P_in, Eigen::MatrixXd &A_in,
-              Eigen::MatrixXd &H_in, Eigen::MatrixXd &R_in, Eigen::MatrixXd &Q_in);
+    // Step 1 initializes the 11-component nominal state, 10-component error covariance, and continuous error-noise intensity before prediction.
+    numx_status_t Init(const Eigen::VectorXd &x_in, const Eigen::MatrixXd &P_in,
+                       const Eigen::MatrixXd &continuousErrorNoise);
 
-    /** Predict the state and state covariance using the process model. */
-    void Predict();
+    // Step 1 also accepts initial A/H and discrete measurement noise for callers that already have those matrices.
+    numx_status_t Init(const Eigen::VectorXd &x_in, const Eigen::MatrixXd &P_in,
+                       const Eigen::MatrixXd &A_in, const Eigen::MatrixXd &H_in,
+                       const Eigen::MatrixXd &R_in, const Eigen::MatrixXd &Q_in);
 
-    /**
-     * Update the state using a linear measurement model.
-     * @param z The new measurement.
-     */
-    void Update(const Eigen::VectorXd &z);
+    // Steps 2 and 3 advance the nonlinear state and STM with RK4, accumulate Q_d, and apply the discrete covariance prediction.
+    numx_status_t Predict(double dt, const NavigationModelInputs &inputs);
 
-    /**
-     * Update the state using a nonlinear measurement model.
-     * @param z The new measurement.
-     */
-    void UpdateEKF(const Eigen::VectorXd &z);
+    // Steps 4 and 5 predict a linear measurement from the nominal state and correct its state and error covariance.
+    numx_status_t Update(const Eigen::VectorXd &z,
+                         const Eigen::MatrixXd &nominalObservationMatrix,
+                         const Eigen::MatrixXd &measurementCovariance);
+
+    // Steps 4 and 5 use a supplied nonlinear predicted measurement and error Jacobian to correct the nominal state and covariance.
+    numx_status_t UpdateEKF(const Eigen::VectorXd &z,
+                            const Eigen::VectorXd &predictedMeasurement,
+                            const Eigen::MatrixXd &measurementJacobian,
+                            const Eigen::MatrixXd &measurementCovariance);
+
+    // Steps 4 and 5 compare relative barometric altitude with predicted Up position to correct the navigation estimate.
+    numx_status_t UpdateBarometer(double relativeAltitude, double variance);
+
+    // Steps 4 and 5 compare local GPS East/North positions with the prediction to correct the navigation estimate.
+    numx_status_t UpdateGPSHorizontal(const Eigen::Vector2d &position,
+                                      const Eigen::Matrix2d &covariance);
+
+    // Steps 4 and 5 predict body specific force and its Jacobian so an accelerometer reading corrects the physics-based estimate.
+    numx_status_t UpdateAccelerometer(const Eigen::Vector3d &specificForce,
+                                      const NavigationModelInputs &inputs,
+                                      const Eigen::Matrix3d &covariance);
+
+    // Step 4 converts continuous white measurement-noise intensity into the covariance of a reading averaged over the supplied interval.
+    static numx_status_t DiscretizeMeasurementNoise(
+        const Eigen::MatrixXd &continuousIntensity, double averagingInterval,
+        Eigen::MatrixXd &measurementCovariance);
+
+    // Returns the nominal state produced by step 1, step 2, or the latest step 5 correction.
+    const Eigen::VectorXd &GetState() const { return X; }
+
+    // Returns the error covariance predicted in step 3 or corrected and reset in step 5.
+    const Eigen::MatrixXd &GetCovariance() const { return P; }
+
+    // Returns the most recent interval STM F calculated in step 2 for discrete covariance prediction.
+    const Eigen::MatrixXd &GetStateTransitionMatrix() const { return F; }
+
+    // Returns the most recent interval process covariance Q_d added in step 3 rather than its continuous intensity.
+    const Eigen::MatrixXd &GetDiscreteProcessCovariance() const { return Qd; }
 
     /** Store a finite square dynamics Jacobian A; errors leave A unchanged. */
     numx_status_t SetDynamicsJacobian(const Eigen::MatrixXd &value);
@@ -106,16 +135,17 @@ public:
         Eigen::MatrixXd &measurementJacobian);
 
 protected:
-    // Sized and initialized by the model; nominal and error-state sizes may differ.
+    // Navigation has 11 nominal components and 10 right-local error components.
     Eigen::VectorXd X; // Nominal state vector
     Eigen::MatrixXd P; // State-error covariance
-    Eigen::MatrixXd Q; // Continuous-time process-noise intensity Q_c
-    Eigen::MatrixXd R; // Measurement-noise covariance
+    Eigen::MatrixXd Q; // Continuous error-noise intensity, already mapped as L Q_c L^T
+    Eigen::MatrixXd R; // Discrete measurement-noise covariance of the latest update
     Eigen::MatrixXd A; // Continuous dynamics Jacobian in error coordinates
     Eigen::MatrixXd H; // Measurement Jacobian in error coordinates
-    Eigen::MatrixXd L; // Process-noise mapping
-    Eigen::MatrixXd M; // Measurement-noise mapping
+    Eigen::MatrixXd F; // Discrete error-state transition / interval STM
+    Eigen::MatrixXd Qd; // Process covariance accumulated over the latest interval
     Eigen::MatrixXd K; // Kalman gain
+    bool initialized = false;
 };
 
 } // namespace astra
