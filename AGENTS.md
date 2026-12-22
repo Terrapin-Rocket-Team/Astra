@@ -10,8 +10,8 @@ replacement for the source.
 
 - Created: **2026-10-06** (America/New_York).
 - Created by: Divyansh Srivastava
-- Last updated: **2026-12-05**.
-- Last updated by: OpenAI Codex (AI agent).
+- Last updated: **2026-12-21**.
+- Last updated by: Claude Code (AI agent), at the request of Naveen Rajaram Sasikala.
 - Initial review: library version **0.2.1**, repository commit **9664ffe**.
 
 **Every change to this file must update `Last updated` and `Last updated by`, and
@@ -34,6 +34,8 @@ affected sections and record that update in the same change.
 | 2026-11-30 | OpenAI Codex (AI agent) | Replaced EKF function-pointer and automatic-differentiation APIs with numeric A/H setters, direct symbolic-generated function calls, and conversion of supplied nominal sensor Jacobians into error coordinates. |
 | 2026-11-30 | OpenAI Codex (AI agent) | Added compiled navigation dynamics and accelerometer Jacobian evaluators, current physics inputs and gradients, and fixed barometer/GPS evaluator wrappers without callbacks. |
 | 2026-12-05 | OpenAI Codex (AI agent) | Implemented and documented navigation EKF initialization, RK4 interval state/STM/process-noise prediction, sensor and general measurement corrections, Joseph covariance correction with quaternion error reset, and explicit measurement-noise discretization. |
+| 2026-12-21 | Claude Code (AI agent), at the request of Naveen Rajaram Sasikala | Added the RadioMessage `RM/` HITL/SITL input path (envelope parser, `HITLData` injection, `withRadioMessageSystemId()`, 512-byte router lines, pinned RadioMessage dependency) and documented it in the HITL/SITL section and repository map. |
+| 2026-12-21 | Claude Code (AI agent), at the request of Naveen Rajaram Sasikala | Fixed the Windows native build: `ExtendedKalmanFilter.o` (~35,000 sections) exceeded the regular PE/COFF signed 16-bit symbol section index, which produced undefined `typeinfo`/`vtable`/Eigen references or ld crashes; `inject_ws2_32.py` now adds `-Wa,-mbig-obj` on Windows native builds only. |
 
 ## What Astra is and how it reaches the flight computer
 
@@ -83,7 +85,7 @@ APIs here and mission-specific changes in the appropriate downstream project.
 | [src/Math](src/Math) | Fixed-size `Vector<N>`, `Quaternion`, and dynamically allocated `Matrix` with copy/move support and matrix operations. Preserve embedded third-party license notices. |
 | [src/RecordData](src/RecordData) | `DataReporter`/`SimpleDataReporter`, `DataLogger`, `EventLogger`, `ILogSink` implementations, storage interfaces/backends, and active `Retrieval/FileReader.h`. |
 | [src/Communication](src/Communication) | `SerialMessageRouter`: buffered text routing across Arduino `Stream` interfaces. |
-| [src/Testing](src/Testing) | Active `HITLParser.h`. `SerialHandler.*` contains commented-out legacy code. |
+| [src/Testing](src/Testing) | Active `HITLParser.h` (CSV `HITL/` packets), `RadioMessageEnvelope.h` (dependency-free `RM/` envelope parser) and `RadioMessageHITL.h` (RadioMessage `HITLData` to `HITLSensorBuffer`). `SerialHandler.*` contains commented-out legacy code. |
 | [src/BlinkBuzz](src/BlinkBuzz) | LED/buzzer patterns, pin registration, and queued asynchronous status feedback. |
 | [src/RetrieveData](src/RetrieveData) | Commented-out legacy SD retrieval; use the active storage/retrieval interfaces for new work. |
 | [examples](examples) | Consumer programs: Avionics, MinimalSensorSetup, UnixMinimal, DataLoggerOnly, SimpleDataReporter, SerialRouterExample, HITLWithRouter, SITL_Example, and MahonyVisualizer. |
@@ -93,7 +95,7 @@ APIs here and mission-specific changes in the appropriate downstream project.
 | [platformio.ini](platformio.ini), [library.json](library.json) | Repository build/test environments and exported library package/dependencies, respectively. Check both when changing dependencies or platform support. |
 | [boards](boards), [custom_variants](custom_variants), [ldscripts](ldscripts) | Maintained STM32H723 board metadata, pin/clock definitions, and linker configuration. These are source files. |
 | [.github/workflows](.github/workflows) | PR test runner and main-branch documentation deployment. |
-| Root Python scripts | `run_tests.py` runs the local build/test matrix; `get_version.py` injects `ASTRA_VERSION`; `inject_ws2_32.py` supplies native Windows socket linkage. |
+| Root Python scripts | `run_tests.py` runs the local build/test matrix; `get_version.py` injects `ASTRA_VERSION`; `inject_ws2_32.py` supplies native Windows socket linkage and the `-Wa,-mbig-obj` big-object flag needed by the EKF translation unit. |
 
 `.pio/` is PlatformIO output/dependency/cache state. `lib/` is the conventional
 local-library slot; declared dependencies live in the manifests rather than a
@@ -409,6 +411,23 @@ the normal manager/state path. At least seven fields supply time, accel, and gyr
 ten enable mag, twelve enable baro, and eighteen enable GPS. Units are those in
 the sensor table; timestamp is seconds.
 
+Astra also accepts the RadioMessage format defined by Astra-Support
+(`docs/radiomessage-envelope.md` there), which is shared with other repositories
+that use RadioMessage:
+
+```text
+RM/<ver>,<target>,<type>,<seq>,<len>,<crc>|<RadioMessage HITLData JSON>
+```
+
+The `RM/` listener checks the envelope (version 1, length, CRC-16/CCITT-FALSE),
+drops packets whose `target` is neither 0 nor the configured system ID (default
+1, set with `withRadioMessageSystemId()`; it warns once), accepts only `HITLData`
+(type 9), and decodes it with RadioMessage's own `HITLData::decode()`.
+RadioMessage is a pinned, unmodified dependency. `HITLData` has no GPS fix flag,
+so `gps_fix = fixqual > 0`. It carries floats, and it has no partial packets, so
+all validity flags are set. The router line buffer is 512 bytes because the line
+is about 355 bytes.
+
 `withHITL()` immediately installs config-owned primary HITL sensors. Later sensor
 setters override the corresponding defaults, so call order matters when wrapping
 sensors or mixing real and simulated inputs. `withHITLInterface()` selects the
@@ -418,7 +437,7 @@ Native tests bypass that automatic mode/connection. The default TCP endpoint is
 `localhost:5555`, configurable through `withSITLEndpoint()` or native build flags.
 
 The application loop calls `sys.update()`. In simulation, an update without a
-timestamp pumps transport/indicators; Astra's `HITL/` listener parses each packet
+timestamp pumps transport/indicators; Astra's `HITL/` or `RM/` listener parses each packet
 and calls `update(simTime)` internally. Do not add a second simulation dispatcher.
 Explicit simulation updates log every cycle rather than observing the hardware
 logging interval. Current simulation baro-baseline setup checks initialization,

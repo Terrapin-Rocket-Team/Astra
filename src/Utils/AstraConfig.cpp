@@ -168,6 +168,12 @@ namespace astra
         return *this;
     }
 
+    AstraConfig &AstraConfig::withRadioMessageSystemId(uint8_t systemId)
+    {
+        radioMessageSystemId = systemId;
+        return *this;
+    }
+
     AstraConfig &AstraConfig::withReporter(DataReporter *reporter)
     {
         if (!reporter)

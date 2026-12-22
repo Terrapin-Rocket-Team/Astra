@@ -17,6 +17,8 @@
 #include "RecordData/Logging/LoggingBackend/ILogSink.h"
 #include "RecordData/DataReporter/SimpleDataReporter.h"
 #include "Testing/HITLParser.h"
+#include "Testing/RadioMessageEnvelope.h"
+#include "Testing/RadioMessageHITL.h"
 #include <cmath>
 #include <cstring>
 using namespace astra;
@@ -168,10 +170,59 @@ void Astra::handleHITLMessage(const char *message, const char *prefix, Stream *s
     if (!HITLParser::parse(payload, simTime))
         return;
 
-    // Avoid recursive router polling when this callback invokes update().
-    instance->inHITLDispatch = true;
-    instance->update(simTime);
-    instance->inHITLDispatch = false;
+    instance->runHITLStep(simTime);
+}
+
+void Astra::handleRadioMessage(const char *message, const char *prefix, Stream *source, void *context)
+{
+    (void)prefix;
+    (void)source;
+
+    Astra *instance = static_cast<Astra *>(context);
+    if (!instance || !message || !instance->config)
+        return;
+
+    RadioMessageEnvelope::Header header;
+    const char *payload = nullptr;
+    size_t payloadLen = 0;
+    RadioMessageEnvelope::Status status = RadioMessageEnvelope::parse(message, header, payload, payloadLen);
+    if (status != RadioMessageEnvelope::Status::Ok)
+    {
+        LOGE("RM: dropped packet (%s)", RadioMessageEnvelope::statusText(status));
+        return;
+    }
+
+    const uint8_t self = instance->config->radioMessageSystemId;
+    if (!RadioMessageEnvelope::isForSystem(header.target, self))
+    {
+        // Another system's packet on a shared link: ignore it, warn once.
+        if (!instance->warnedForeignRadioMessage)
+        {
+            LOGW("RM: ignoring packets for system %u (this system is %u)", header.target, self);
+            instance->warnedForeignRadioMessage = true;
+        }
+        return;
+    }
+
+    if (header.type != HITLData::type)
+    {
+        LOGE("RM: unsupported RadioMessage type %u", header.type);
+        return;
+    }
+
+    double simTime = 0.0;
+    if (!RadioMessageHITL::inject(payload, payloadLen, simTime))
+        return;
+
+    instance->runHITLStep(simTime);
+}
+
+void Astra::runHITLStep(double simTime)
+{
+    // Avoid recursive router polling when this step invokes update().
+    inHITLDispatch = true;
+    update(simTime);
+    inHITLDispatch = false;
 }
 
 bool Astra::beginDefaultTimeReporter(void *context)
@@ -313,7 +364,7 @@ int Astra::init()
 
     // Setup SerialMessageRouter for command handling
     if (!messageRouter)
-        messageRouter = new SerialMessageRouter(4, 8, 256);
+        messageRouter = new SerialMessageRouter(4, 8, 512); // 512: RadioMessage HITL lines are ~355 bytes
     else
         messageRouter->reset();
 
@@ -325,6 +376,7 @@ int Astra::init()
         if (hitlStream)
             messageRouter->withInterface(hitlStream);
         messageRouter->withListener("HITL/", handleHITLMessage, this);
+        messageRouter->withListener(RadioMessageEnvelope::PREFIX, handleRadioMessage, this);
     }
 
     delay(10);

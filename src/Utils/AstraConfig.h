@@ -4,6 +4,7 @@
 #include <Arduino.h>
 #include "RecordData/Logging/LoggingBackend/ILogSink.h"
 #include "Sensors/SensorManager/SensorManager.h"
+#include "Testing/RadioMessageEnvelope.h"
 #include <stdint.h>
 
 namespace astra
@@ -163,6 +164,13 @@ namespace astra
         // Override the SITL TCP endpoint used by native runs.
         AstraConfig &withSITLEndpoint(const char *host, uint16_t port);
 
+        // Set the system ID Astra answers to in RadioMessage envelopes ("RM/" packets).
+        // Packets addressed to another system are ignored; target 0 reaches every system.
+        // Defaults to RadioMessageEnvelope::SYSTEM_ASTRA (1). IDs are assigned in the
+        // Astra-Support registry.
+        AstraConfig &withRadioMessageSystemId(uint8_t systemId);
+        uint8_t getRadioMessageSystemId() const { return radioMessageSystemId; }
+
         // Register an explicit non-sensor reporter that Astra should include in telemetry.
         AstraConfig &withReporter(DataReporter *reporter);
 
@@ -230,6 +238,7 @@ namespace astra
         char systemName[SYSTEM_NAME_MAX_LEN] = {0};
         bool sitlHostConfigured = false;
         uint16_t sitlPort = 0;
+        uint8_t radioMessageSystemId = RadioMessageEnvelope::SYSTEM_ASTRA;
         bool baroMachLockoutEnabled = false;
         double baroMachLockoutThreshold = 0.7;
         HITLAccel *hitlAccelOwned = nullptr;

@@ -1058,6 +1058,84 @@ void test_hitl_router_ignores_invalid_packet() {
     local_tearDown();
 }
 
+// Same golden line as Astra-Support/tests/test_radiomessage.py, addressed to Astra (target 1).
+static const char *RM_GOLDEN_LINE =
+    "RM/1,1,9,0,334,554A|{\"type\":\"HITLData\",\"deviceId\":0,\"data\":{\"t\":1.2340000,"
+    "\"ax\":0.5000000,\"ay\":1.0000000,\"az\":9.8100000,\"gx\":0.1000000,\"gy\":0.2000000,\"gz\":0.3000000,"
+    "\"mx\":20.0000000,\"my\":10.0000000,\"mz\":-45.0000000,\"pressure_hPa\":1013.2500000,"
+    "\"temp_C\":25.5000000,\"lat\":38.9869000,\"lon\":-76.9426000,\"alt_m\":100.5000000,"
+    "\"fixqual\":8,\"heading_deg\":90.0000000}}\n";
+
+static RecordingState *startHITLWithRecordingState(AstraConfig &config) {
+    state = new RecordingState();
+    config.withState(state).withHITL();
+    astra = new Astra(&config);
+    TEST_ASSERT_EQUAL(0, astra->init());
+    return static_cast<RecordingState *>(state);
+}
+
+void test_radiomessage_router_drives_core_update() {
+    local_setUp();
+    AstraConfig config;
+    RecordingState *rec = startHITLWithRecordingState(config);
+
+    Serial.simulateInput(RM_GOLDEN_LINE);
+    TEST_ASSERT_TRUE(astra->update());
+
+    TEST_ASSERT_TRUE(rec->sawOrientation);
+    TEST_ASSERT_TRUE(rec->sawPredict);
+    TEST_ASSERT_TRUE(rec->sawGPS);
+    TEST_ASSERT_TRUE(rec->sawBaro);
+    TEST_ASSERT_TRUE(astra->didUpdateState());
+    TEST_ASSERT_FLOAT_WITHIN(1e-4, 9.81, HITLSensorBuffer::instance().data.accel.z());
+    local_tearDown();
+}
+
+void test_radiomessage_router_ignores_packet_for_other_system() {
+    local_setUp();
+    AstraConfig config;
+    config.withRadioMessageSystemId(7); // this board is system 7; the golden line targets 1
+    RecordingState *rec = startHITLWithRecordingState(config);
+
+    Serial.simulateInput(RM_GOLDEN_LINE);
+    TEST_ASSERT_TRUE(astra->update());
+
+    TEST_ASSERT_FALSE(rec->sawOrientation);
+    TEST_ASSERT_FALSE(astra->didUpdateState());
+    local_tearDown();
+}
+
+void test_radiomessage_router_accepts_broadcast_target() {
+    local_setUp();
+    AstraConfig config;
+    config.withRadioMessageSystemId(7);
+    RecordingState *rec = startHITLWithRecordingState(config);
+
+    // Same packet addressed to system 0 (any); the CRC covers only the payload.
+    std::string line = RM_GOLDEN_LINE;
+    line.replace(0, 6, "RM/1,0");
+    Serial.simulateInput(line.c_str());
+    TEST_ASSERT_TRUE(astra->update());
+
+    TEST_ASSERT_TRUE(rec->sawOrientation);
+    local_tearDown();
+}
+
+void test_radiomessage_router_drops_corrupted_packet() {
+    local_setUp();
+    AstraConfig config;
+    RecordingState *rec = startHITLWithRecordingState(config);
+
+    std::string line = RM_GOLDEN_LINE;
+    line.replace(line.find("9.8100000"), 9, "9.8200000");
+    Serial.simulateInput(line.c_str());
+    TEST_ASSERT_TRUE(astra->update());
+
+    TEST_ASSERT_FALSE(rec->sawOrientation);
+    TEST_ASSERT_FALSE(astra->didUpdateState());
+    local_tearDown();
+}
+
 void test_update_with_mag_only_sensor_does_not_predict() {
     local_setUp();
     state = new DefaultState();
@@ -1515,6 +1593,10 @@ void run_test_astra_tests()
     RUN_TEST(test_hitl_router_drives_core_update_from_serial);
     RUN_TEST(test_hitl_ready_probe_waits_for_first_timed_update);
     RUN_TEST(test_hitl_router_ignores_invalid_packet);
+    RUN_TEST(test_radiomessage_router_drives_core_update);
+    RUN_TEST(test_radiomessage_router_ignores_packet_for_other_system);
+    RUN_TEST(test_radiomessage_router_accepts_broadcast_target);
+    RUN_TEST(test_radiomessage_router_drops_corrupted_packet);
     RUN_TEST(test_hitl_baro_origin_set_once_from_first_packet);
     RUN_TEST(test_complete_update_cycle);
     RUN_TEST(test_multiple_update_cycles);

@@ -54,6 +54,9 @@ namespace astra
 
         static void handleCommandMessage(const char* message, const char* prefix, Stream* source, void* context);
         static void handleHITLMessage(const char* message, const char* prefix, Stream* source, void* context);
+        static void handleRadioMessage(const char* message, const char* prefix, Stream* source, void* context);
+        void runHITLStep(double simTime);
+        bool warnedForeignRadioMessage = false;
         static bool beginDefaultTimeReporter(void *context);
         static double updateDefaultTimeReporter(void *context);
     };
