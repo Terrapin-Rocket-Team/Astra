@@ -856,11 +856,57 @@ by $F_k$, use $H_{k+1}$.
 
 ### Step 1 — Initialize the filter
 
-Call `Init(X0, P0, effectiveQc)` with the starting estimate, its error
-covariance, and the continuous process-noise intensity $Q_{\mathrm{eff}}=LQ_cL^\top$.
-Set $t_{\mathrm{prev}}=t_0$. Assume zero-mean process and measurement noise
-that are independent of each other, with each new reading's noise
-uncorrelated with the predicted error.
+Call `Init(X0, P0, effectiveQc)` with the starting estimate, its covariance
+and the continuous process-noise intensity $Q_{\mathrm{eff}}=LQ_cL^\top$.
+Set $t_{\mathrm{prev}}=t_0$.
+
+#### Process noise $Q_k$
+
+As a rough starting point, we use the position and velocity variances
+from unmodeled acceleration and ignore their correlations.
+We’ll tune $Q$ later using flight data and let Step 2 compute the full
+$10\times10$ covariance $Q_k$ from $Q_{\mathrm{eff}}$.
+
+$$
+Q_{k,pv}^{\mathrm{diag}}=
+\begin{bmatrix}
+(\sigma_{a_x}\Delta t^2/2)^2&0&0&0&0&0\\
+0&(\sigma_{a_y}\Delta t^2/2)^2&0&0&0&0\\
+0&0&(\sigma_{a_z}\Delta t^2/2)^2&0&0&0\\
+0&0&0&(\sigma_{a_x}\Delta t)^2&0&0\\
+0&0&0&0&(\sigma_{a_y}\Delta t)^2&0\\
+0&0&0&0&0&(\sigma_{a_z}\Delta t)^2
+\end{bmatrix}.
+$$
+
+#### Measurement noise $R_k$ for GPS and barometer
+
+We assume independent errors, so $R_k$ has GPS $x$ and $y$ variances and
+barometer $z$ variance on the diagonal, with zeros elsewhere.
+The example uses [1.5 m GPS CEP](https://content.u-blox.com/sites/default/files/MAX-M10_ProductSummary_UBX-20017987.pdf#page=2)
+with equal horizontal uncertainty and a BMP390 at sea level.
+
+$$
+R_k=
+\begin{bmatrix}
+\dfrac{\mathrm{CEP}^2}{2\ln 2}&0&0\\
+0&\dfrac{\mathrm{CEP}^2}{2\ln 2}&0\\
+0&0&\left(\dfrac{\sigma_P}{\rho(h_k)g}\right)^2
+\end{bmatrix}
+\approx
+\begin{bmatrix}
+1.623&0&0\\
+0&1.623&0\\
+0&0&0.005613
+\end{bmatrix}\,\mathrm{m^2}.
+$$
+
+| Barometer | Datasheet settings | RMS pressure noise | $R_{\mathrm{baro}}(0)$ in $\mathrm{m^2}$ |
+| --- | --- | ---: | ---: |
+| [BMP390](https://www.bosch-sensortec.com/media/boschsensortec/downloads/datasheets/bst-bmp390-ds002.pdf) | 25 Hz, 32× pressure oversampling | 0.90 Pa | 0.005613 |
+| [DPS368 standard](https://www.infineon.com/assets/row/public/documents/30/49/infineon-dps368-datasheet-en.pdf#page=31) | 16×, up to 32 Hz for pressure only | 0.35 Pa | 0.000849 |
+| [DPS368 high precision](https://www.infineon.com/assets/row/public/documents/30/49/infineon-dps368-datasheet-en.pdf#page=31) | 64×, up to 8 Hz for pressure only | 0.20 Pa | 0.000277 |
+| [LPS22DF](https://www.st.com/resource/en/datasheet/lps22df.pdf#page=34) | 512 averages, bandwidth ODR/9, up to 25 Hz in this mode | 0.34 Pa | 0.000801 |
 
 ### Step 2 — Predict the state and STM
 
