@@ -78,6 +78,18 @@ the same continuous-noise convention. Three-matrix initialization clears saved
 six-matrix overload also saves its supplied `A`, `H`, and `R`, setting active
 `measurementSize` from the rows of `H`.
 
+To evaluate the continuous equations of motion at a single state, call
+
+```cpp
+const Eigen::VectorXd xDot = astra::ExtendedKalmanFilter::Dynamics(x, inputs);
+```
+
+The result is `[velocity_ENU(3), acceleration_ENU(3), qDot_wxyz(4), 0]`.
+The last entry is zero because the nominal drag correction stays constant.
+Supply a unit quaternion, current force coefficients, and body gyro rates.
+This static call needs no filter initialization or timestep and returns an
+empty vector if the state, required inputs, or resulting rates are invalid.
+
 `Predict(dt, inputs)` requires a positive interval in seconds and current
 `NavigationModelInputs`. It uses RK4 to advance the nonlinear nominal state,
 interval STM, and accumulated process covariance together:
@@ -124,6 +136,45 @@ the active `measurementSize`, `H`, and `R` to that sensor's dimensions, so one
 filter can process all three sensors. Barometric input is relative Up altitude
 in metres; GPS input is local East/North position in metres, not latitude and
 longitude. Accelerometer input is body-frame specific force in m/s².
+
+### Combine readings at one timestamp
+
+`MeasurementJacobian` evaluates the six predicted readings and their 6-by-10
+Jacobian together. It writes to the supplied model without changing the
+filter. Rows 0–1 are GPS East/North, row 2 is barometric Up, and rows 3–5
+are body-frame specific force X/Y/Z.
+
+```cpp
+using EKF = astra::ExtendedKalmanFilter;
+EKF::NavigationMeasurementModel model;
+if (EKF::MeasurementJacobian(filter.GetState(), inputs, model) != NUMX_OK) return;
+const auto& H = model.jacobian;
+const auto& predicted = model.prediction;
+```
+
+For correction, `UpdateNavigation` evaluates the model internally. Create a
+fresh set of readings for each timestamp. This example combines GPS and
+accelerometer readings with independent noise while the barometer is idle.
+
+```cpp
+EKF::NavigationMeasurements readings;
+readings.hasGPS = true;
+readings.values.head<2>() = localEN;
+readings.covariance.topLeftCorner<2, 2>() = gpsCovariance;
+readings.hasAccelerometer = true;
+readings.values.tail<3>() = specificForceBody;
+readings.covariance.bottomRightCorner<3, 3>() = accelerometerCovariance;
+if (filter.UpdateNavigation(readings, inputs) != NUMX_OK) return;
+```
+
+For a fresh barometer reading, set `hasBarometer`, `values(2)` and
+`covariance(2, 2)`. The filter selects the flagged rows in order and the
+corresponding rows and columns of the covariance, including any supplied
+cross-covariances. With all flags set, `GetMeasurementJacobian()` returns
+the full six rows after correction. With the flags above it returns five.
+Position-only updates skip the force calculation. Skip the update when no
+sensor has a new reading. An empty selection returns `NUMX_ERR_INVALID_ARG`.
+Use each sample once, either through this call or through its sensor wrapper.
 
 For another sensor, use
 `UpdateEKF(z, predictedMeasurement, H_error, Rd)`. Supply `h(x)` evaluated at

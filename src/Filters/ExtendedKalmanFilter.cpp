@@ -6,13 +6,19 @@
 
 namespace astra {
 
-struct NavigationLinearization {
+struct NavigationForces {
     Eigen::Matrix3d rotation;
     Eigen::Vector3d dragAcceleration = Eigen::Vector3d::Zero();
+    double thrustAcceleration = 0;
+    Eigen::Vector3d relativeVelocity;
+    double speed = 0;
+    double dragArea = 0;
+};
+
+struct NavigationLinearization : NavigationForces {
     Eigen::Matrix3d dragVelocity = Eigen::Matrix3d::Zero();
     Eigen::Vector3d dragAltitude = Eigen::Vector3d::Zero();
     Eigen::Vector3d dragCorrection = Eigen::Vector3d::Zero();
-    double thrustAcceleration = 0;
 };
 
 // Steps 1, 3, and 5 validate finite symmetric positive-semidefinite covariances so the saved uncertainty remains meaningful.
@@ -55,31 +61,26 @@ static Eigen::Matrix3d skew(const Eigen::Vector3d &value)
     return result;
 }
 
-// Evaluates the shared prederived drag and rotation terms at a valid navigation state.
-//evaluates drag and stuff using lookup table values and current state. NEED TO CHECK 
-//needed for our A matrix and state propogation 
-static bool linearizeNavigation(const Eigen::VectorXd &state,
-                                const ExtendedKalmanFilter::NavigationModelInputs &inputs,
-                                NavigationLinearization &result)
+// Step 2 computes the forces once so the nominal dynamics and their optional linearization use the same acceleration.
+static bool evaluateNavigationForces(const Eigen::VectorXd &state,
+                                     const ExtendedKalmanFilter::NavigationModelInputs &inputs,
+                                     NavigationForces &result)
 {
     if (state.size() != 11 || !state.allFinite() || !inputs.windENU.allFinite() ||
         !inputs.bodyRates.allFinite()) {
         return false;
     }
     const double values[] = {
-        inputs.mass, inputs.thrust, inputs.density, inputs.densityGradient,
-        inputs.soundSpeed, inputs.soundSpeedGradient, inputs.bodyDragCoefficient,
-        inputs.bodyDragCoefficientMachSlope, inputs.referenceArea,
-        inputs.airbrakeDragArea, inputs.airbrakeDragAreaMachSlope
+        inputs.mass, inputs.thrust, inputs.density, inputs.bodyDragCoefficient,
+        inputs.referenceArea, inputs.airbrakeDragArea
     };
     for (double value : values) {
         if (!std::isfinite(value)) {
             return false;
         }
     }
-    if (inputs.mass <= 0 || inputs.soundSpeed <= 0 || inputs.density < 0 ||
-        inputs.referenceArea < 0 || inputs.bodyDragCoefficient < 0 ||
-        inputs.airbrakeDragArea < 0) {
+    if (inputs.mass <= 0 || inputs.density < 0 || inputs.referenceArea < 0 ||
+        inputs.bodyDragCoefficient < 0 || inputs.airbrakeDragArea < 0) {
         return false;
     }
     const Eigen::Vector4d q = state.segment<4>(6);
@@ -96,21 +97,85 @@ static bool linearizeNavigation(const Eigen::VectorXd &state,
         !std::isfinite(halfInverseMass)) {
         return false;
     }
-    const Eigen::Vector3d relativeVelocity = state.segment<3>(3) - inputs.windENU;
-    if (!relativeVelocity.allFinite()) {
+    result.relativeVelocity = state.segment<3>(3) - inputs.windENU;
+    if (!result.relativeVelocity.allFinite()) {
         return false;
     }
-    const double speed = relativeVelocity.stableNorm();
-    if (!std::isfinite(speed)) {
+    result.speed = result.relativeVelocity.stableNorm();
+    if (!std::isfinite(result.speed)) {
         return false;
     }
+    if (result.speed == 0) {
+        result.dragAcceleration.setZero();
+        return true;
+    }
+    const double bodyDragArea = inputs.bodyDragCoefficient * inputs.referenceArea;
+    result.dragArea = state(10) * bodyDragArea + inputs.airbrakeDragArea;
+    const double dragScale = inputs.density * halfInverseMass * result.dragArea * result.speed;
+    result.dragAcceleration = -dragScale * result.relativeVelocity;
+    return result.dragAcceleration.allFinite();
+}
+
+// Step 2 evaluates f(x, u) so each RK4 stage can integrate the rocket's nonlinear equations of motion.
+static Eigen::VectorXd navigationDynamics(const Eigen::VectorXd &state,
+                                          const Eigen::Vector3d &bodyRates,
+                                          const NavigationForces &forces)
+{
+    const Eigen::Vector3d velocity = state.segment<3>(3);
+    const Eigen::Vector3d gravity(0, 0, -9.81);
+    const Eigen::Vector3d thrustAcceleration = forces.thrustAcceleration * forces.rotation.col(2);
+    const Eigen::Vector3d acceleration = thrustAcceleration + forces.dragAcceleration + gravity;
+
+    const double qw = state(6);
+    const Eigen::Vector3d qv = state.segment<3>(7);
+    Eigen::Vector4d qDot;
+    qDot(0) = -0.5 * qv.dot(bodyRates);
+    qDot.tail<3>() = 0.5 * (qw * bodyRates + qv.cross(bodyRates));
+
+    Eigen::VectorXd xDot(11);
+    xDot << velocity, acceleration, qDot, 0.0; // The nominal drag correction c stays constant.
+    return xDot;
+}
+
+// Dynamics of the system
+Eigen::VectorXd ExtendedKalmanFilter::Dynamics(const Eigen::VectorXd &state,
+                                               const NavigationModelInputs &inputs)
+{
+    NavigationForces forces;
+    if (!evaluateNavigationForces(state, inputs, forces)) {
+        return {};
+    }
+    Eigen::VectorXd xDot = navigationDynamics(state, inputs.bodyRates, forces);
+    if (!xDot.allFinite()) {
+        return {};
+    }
+    return xDot;
+}
+
+// Evaluates the drag derivatives needed for the dynamics and accelerometer Jacobians.
+//evaluates drag and stuff using lookup table values and current state. NEED TO CHECK
+//needed for our A matrix and state propogation
+static bool linearizeNavigation(const Eigen::VectorXd &state,
+                                const ExtendedKalmanFilter::NavigationModelInputs &inputs,
+                                NavigationLinearization &result)
+{
+    if (!evaluateNavigationForces(state, inputs, result) ||
+        !std::isfinite(inputs.soundSpeed) || inputs.soundSpeed <= 0 ||
+        !std::isfinite(inputs.densityGradient) || !std::isfinite(inputs.soundSpeedGradient) ||
+        !std::isfinite(inputs.bodyDragCoefficientMachSlope) ||
+        !std::isfinite(inputs.airbrakeDragAreaMachSlope)) {
+        return false;
+    }
+    const double speed = result.speed;
     if (speed == 0) {
         return true;
     }
 
+    const Eigen::Vector3d &relativeVelocity = result.relativeVelocity;
+    const double halfInverseMass = 0.5 / inputs.mass;
     const double bodyDragArea = inputs.bodyDragCoefficient * inputs.referenceArea;
     const double bodyDragAreaSlope = inputs.bodyDragCoefficientMachSlope * inputs.referenceArea;
-    const double dragArea = state(10) * bodyDragArea + inputs.airbrakeDragArea;
+    const double dragArea = result.dragArea;
     const double dragAreaMachSlope = state(10) * bodyDragAreaSlope
         + inputs.airbrakeDragAreaMachSlope;
     const double mach = speed / inputs.soundSpeed;
@@ -122,13 +187,12 @@ static bool linearizeNavigation(const Eigen::VectorXd &state,
     const double densityGradientScale = inputs.densityGradient * halfInverseMass;
     const double altitudeScale = densityGradientScale * dragArea
         + densityScale * dragAreaAltitudeGradient;
-    const double dragScale = densityScale * dragArea * speed;
     const double correctionScale = densityScale * bodyDragArea * speed;
     const double coefficients[] = {
         bodyDragArea, bodyDragAreaSlope, dragArea, dragAreaMachSlope, mach,
         soundGradientRatio, machAltitudeGradient, dragAreaAltitudeGradient,
         dragAreaSpeedGradient, densityScale, densityGradientScale, altitudeScale,
-        dragScale, correctionScale
+        correctionScale
     };
     for (double value : coefficients) {
         if (!std::isfinite(value)) {
@@ -144,7 +208,6 @@ static bool linearizeNavigation(const Eigen::VectorXd &state,
         !frozenDragDerivative.allFinite() || !machDragDerivative.allFinite()) {
         return false;
     }
-    result.dragAcceleration = -dragScale * relativeVelocity;
     result.dragVelocity = -densityScale * (frozenDragDerivative + machDragDerivative);
     result.dragAltitude = -(speed * altitudeScale) * relativeVelocity;
     result.dragCorrection = -correctionScale * relativeVelocity;
@@ -152,7 +215,7 @@ static bool linearizeNavigation(const Eigen::VectorXd &state,
         && result.dragAltitude.allFinite() && result.dragCorrection.allFinite();
 }
 
-// Step 2 builds the continuous error Jacobian at each nominal RK4 stage so the STM follows the current reference trajectory.
+// Returns dyanmics Jacobian A. Takes in the placeholds and evaluates them in that timestep
 static Eigen::Matrix<double, 10, 10> navigationDynamicsJacobian(
     const NavigationLinearization &model,
     const ExtendedKalmanFilter::NavigationModelInputs &inputs)
@@ -168,16 +231,40 @@ static Eigen::Matrix<double, 10, 10> navigationDynamicsJacobian(
     return result;
 }
 
-// Step 4 builds the specific-force error Jacobian so accelerometer corrections use the same drag model as prediction.
-static Eigen::Matrix<double, 3, 10> navigationAccelerometerJacobian(
-    const NavigationLinearization &model)
+// Step 4 shares the first three rows of H so GPS and barometer readings can be used without a drag model.
+static Eigen::Matrix<double, 3, 10> positionMeasurementJacobian()
 {
-    Eigen::Matrix<double, 3, 10> result = Eigen::Matrix<double, 3, 10>::Zero();
-    result.col(2) = model.rotation.transpose() * model.dragAltitude;
-    result.block<3, 3>(0, 3) = model.rotation.transpose() * model.dragVelocity;
-    result.block<3, 3>(0, 6) = skew(model.rotation.transpose() * model.dragAcceleration);
-    result.col(9) = model.rotation.transpose() * model.dragCorrection;
-    return result;
+    return Eigen::Matrix<double, 3, 10>::Identity();
+}
+
+// Step 4 evaluates H and h together so all six rows use the same nominal state and body rotation.
+numx_status_t ExtendedKalmanFilter::MeasurementJacobian(
+    const Eigen::VectorXd &state, const NavigationModelInputs &inputs,
+    NavigationMeasurementModel &result)
+{
+    NavigationLinearization model;
+    if (!linearizeNavigation(state, inputs, model)) {
+        return NUMX_ERR_INVALID_ARG;
+    }
+    const Eigen::Matrix3d enuToBody = model.rotation.transpose();
+    const Eigen::Vector3d bodyDrag = enuToBody * model.dragAcceleration;
+    NavigationMeasurementModel candidate;
+    candidate.prediction.head<3>() = state.head<3>();
+    candidate.prediction.tail<3>() = bodyDrag;
+    candidate.prediction(5) += model.thrustAcceleration;
+
+    auto &jacobian = candidate.jacobian;
+    jacobian.topRows<3>() = positionMeasurementJacobian();
+    jacobian.block<3, 2>(3, 0).setZero();
+    jacobian.block<3, 1>(3, 2) = enuToBody * model.dragAltitude;
+    jacobian.block<3, 3>(3, 3) = enuToBody * model.dragVelocity;
+    jacobian.block<3, 3>(3, 6) = skew(bodyDrag);
+    jacobian.block<3, 1>(3, 9) = enuToBody * model.dragCorrection;
+    if (!jacobian.allFinite() || !candidate.prediction.allFinite()) {
+        return NUMX_ERR_INVALID_ARG;
+    }
+    result = candidate;
+    return NUMX_OK;
 }
 
 // Step 2 uses supplied altitude gradients and Mach slopes to update local physics values consistently along the RK4 reference trajectory.
@@ -234,15 +321,7 @@ static bool navigationPredictionDerivative(
         return false;
     }
     const Eigen::Matrix<double, 10, 10> dynamics = navigationDynamicsJacobian(model, inputs);
-    const double qw = normalizedState(6);
-    const Eigen::Vector3d qv = normalizedState.segment<3>(7);
-    derivative.state = Eigen::VectorXd::Zero(11);
-    derivative.state.head<3>() = normalizedState.segment<3>(3);
-    derivative.state.segment<3>(3) = model.thrustAcceleration * model.rotation.col(2)
-        + model.dragAcceleration;
-    derivative.state(5) -= 9.81;
-    derivative.state(6) = -0.5 * qv.dot(inputs.bodyRates);
-    derivative.state.segment<3>(7) = 0.5 * (qw * inputs.bodyRates + qv.cross(inputs.bodyRates));
+    derivative.state = navigationDynamics(normalizedState, inputs.bodyRates, model);
     derivative.transition = dynamics * transition;
     derivative.processCovariance = dynamics * processCovariance
         + processCovariance * dynamics.transpose() + continuousErrorNoise;
@@ -424,15 +503,11 @@ numx_status_t ExtendedKalmanFilter::EvaluateAccelerometerJacobian(
         (A.size() > 0 && A.cols() != 10)) {
         return NUMX_ERR_INVALID_ARG;
     }
-    NavigationLinearization model;
-    if (!linearizeNavigation(nominalState, inputs, model)) {
+    NavigationMeasurementModel model;
+    if (MeasurementJacobian(nominalState, inputs, model) != NUMX_OK) {
         return NUMX_ERR_INVALID_ARG;
     }
-    const Eigen::Matrix<double, 3, 10> candidate = navigationAccelerometerJacobian(model);
-    if (!candidate.allFinite()) {
-        return NUMX_ERR_INVALID_ARG;
-    }
-    H = candidate;
+    H = model.jacobian.bottomRows<3>();
     return NUMX_OK;
 }
 
@@ -467,9 +542,7 @@ Eigen::Matrix<double, 1, 10> ExtendedKalmanFilter::BarometerJacobian()
     // Columns: [dp_E dp_N dp_U dv_E dv_N dv_U dth_x dth_y dth_z dc].
     // H_baro = [ 0    0    1    0    0    0    0     0     0    0 ].
     // One row: relative barometric altitude (Up).
-    Eigen::Matrix<double, 1, 10> jacobian = Eigen::Matrix<double, 1, 10>::Zero();
-    jacobian(0, 2) = 1;
-    return jacobian;
+    return positionMeasurementJacobian().bottomRows<1>();
 }
 
 // Returns the GPS measurement Jacobian H_gps that selects East and North position errors.
@@ -479,10 +552,7 @@ Eigen::Matrix<double, 2, 10> ExtendedKalmanFilter::GPSHorizontalJacobian()
     // Columns: [dp_E dp_N dp_U dv_E dv_N dv_U dth_x dth_y dth_z dc].
     // H_gps = [ 1    0    0    0    0    0    0     0     0    0 ]  East
     //         [ 0    1    0    0    0    0    0     0     0    0 ]  North.
-    Eigen::Matrix<double, 2, 10> jacobian = Eigen::Matrix<double, 2, 10>::Zero();
-    jacobian(0, 0) = 1;
-    jacobian(1, 1) = 1;
-    return jacobian;
+    return positionMeasurementJacobian().topRows<2>();
 }
 
 // Converts a supplied nominal sensor Jacobian J into the right-local measurement Jacobian H.
@@ -664,30 +734,75 @@ numx_status_t ExtendedKalmanFilter::Update(
     return UpdateEKF(z, predictedMeasurement, measurementJacobian, measurementCovariance);
 }
 
-// Steps 4 and 5 compare a relative barometric-altitude reading with predicted Up position to correct the state and covariance.
-numx_status_t ExtendedKalmanFilter::UpdateBarometer(double relativeAltitude, double variance)
+// Steps 4 and 5 select matching rows of z, h and H and both axes of R so only fresh readings enter the correction.
+numx_status_t ExtendedKalmanFilter::UpdateNavigation(
+    const NavigationMeasurements &measurements, const NavigationModelInputs &inputs)
 {
     if (!initialized || stateSize != 11 || X.size() != 11) {
         return NUMX_ERR_INVALID_ARG;
     }
-    Eigen::VectorXd measurement(1);
-    measurement(0) = relativeAltitude;
-    Eigen::VectorXd prediction(1);
-    prediction(0) = X(2);
-    Eigen::MatrixXd covariance(1, 1);
-    covariance(0, 0) = variance;
-    return UpdateEKF(measurement, prediction, BarometerJacobian(), covariance);
+
+    int rows[6];
+    int count = 0;
+    if (measurements.hasGPS) {
+        rows[count++] = 0;
+        rows[count++] = 1;
+    }
+    if (measurements.hasBarometer) {
+        rows[count++] = 2;
+    }
+    if (measurements.hasAccelerometer) {
+        rows[count++] = 3;
+        rows[count++] = 4;
+        rows[count++] = 5;
+    }
+    if (count == 0) {
+        return NUMX_ERR_INVALID_ARG;
+    }
+
+    NavigationMeasurementModel model;
+    if (measurements.hasAccelerometer) {
+        if (MeasurementJacobian(X, inputs, model) != NUMX_OK) {
+            return NUMX_ERR_INVALID_ARG;
+        }
+    } else {
+        model.prediction.head<3>() = X.head<3>();
+        model.jacobian.topRows<3>() = positionMeasurementJacobian();
+    }
+
+    Eigen::VectorXd z(count), prediction(count);
+    Eigen::MatrixXd jacobian(count, 10), covariance(count, count);
+    for (int i = 0; i < count; ++i) {
+        const int row = rows[i];
+        z(i) = measurements.values(row);
+        prediction(i) = model.prediction(row);
+        jacobian.row(i) = model.jacobian.row(row);
+        for (int j = 0; j < count; ++j) {
+            covariance(i, j) = measurements.covariance(row, rows[j]);
+        }
+    }
+    return UpdateEKF(z, prediction, jacobian, covariance);
+}
+
+// Steps 4 and 5 select the barometer row to correct relative Up position.
+numx_status_t ExtendedKalmanFilter::UpdateBarometer(double relativeAltitude, double variance)
+{
+    NavigationMeasurements measurements;
+    measurements.hasBarometer = true;
+    measurements.values(2) = relativeAltitude;
+    measurements.covariance(2, 2) = variance;
+    return UpdateNavigation(measurements, NavigationModelInputs{});
 }
 
 // Steps 4 and 5 compare a local East/North GPS reading with the predicted position to correct the state and covariance.
 numx_status_t ExtendedKalmanFilter::UpdateGPSHorizontal(
     const Eigen::Vector2d &position, const Eigen::Matrix2d &covariance)
 {
-    if (!initialized || stateSize != 11 || X.size() != 11) {
-        return NUMX_ERR_INVALID_ARG;
-    }
-    const Eigen::Vector2d prediction = X.head<2>();
-    return UpdateEKF(position, prediction, GPSHorizontalJacobian(), covariance);
+    NavigationMeasurements measurements;
+    measurements.hasGPS = true;
+    measurements.values.head<2>() = position;
+    measurements.covariance.topLeftCorner<2, 2>() = covariance;
+    return UpdateNavigation(measurements, NavigationModelInputs{});
 }
 
 // Steps 4 and 5 predict body specific force and its Jacobian so an accelerometer reading corrects the physics-based state and covariance.
@@ -695,16 +810,11 @@ numx_status_t ExtendedKalmanFilter::UpdateAccelerometer(
     const Eigen::Vector3d &specificForce, const NavigationModelInputs &inputs,
     const Eigen::Matrix3d &covariance)
 {
-    if (!initialized || stateSize != 11 || X.size() != 11) {
-        return NUMX_ERR_INVALID_ARG;
-    }
-    NavigationLinearization model;
-    if (!linearizeNavigation(X, inputs, model)) {
-        return NUMX_ERR_INVALID_ARG;
-    }
-    const Eigen::Vector3d prediction = Eigen::Vector3d::UnitZ() * model.thrustAcceleration
-        + model.rotation.transpose() * model.dragAcceleration;
-    return UpdateEKF(specificForce, prediction, navigationAccelerometerJacobian(model), covariance);
+    NavigationMeasurements measurements;
+    measurements.hasAccelerometer = true;
+    measurements.values.tail<3>() = specificForce;
+    measurements.covariance.bottomRightCorner<3, 3>() = covariance;
+    return UpdateNavigation(measurements, inputs);
 }
 
 // Step 4 converts continuous white-noise intensity into covariance for a sensor reading averaged over its interval.

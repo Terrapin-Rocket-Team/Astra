@@ -1,4 +1,10 @@
-# Extended Kalman Filter 
+# Extended Kalman Filter
+
+> **Reference frame.** We use a local East–North–Up (ENU) frame centered at
+> the launch site. The positive $x$, $y$, and $z$ axes point east, north,
+> and up, respectively. For our expected maximum flight time of about
+> 10 minutes, we treat this frame as approximately inertial and neglect
+> Earth's rotation.
 
 # Proposal: Physics-Based Propagation Model for the Flight Kalman Filter
 
@@ -27,11 +33,12 @@ The current filter drives propagation directly with accelerometer readings, hold
 
 | State | Symbol | Notes |
 | --- | --- | --- |
-| Position (NED or local ENU) | $\mathbf{p}$ | 3 states |
-| Velocity | $\mathbf{v}$ | 3 states |
-| Attitude | $q$ | Quaternion, propagated with gyro rates; use a three-component attitude error for the covariance |
-| Accelerometer bias | $\mathbf{b}_a$ | Optional / prospective |
+| Position (local ENU) | $\mathbf p=[p_x,p_y,p_z]^\top$ | East, North, Up in metres |
+| Velocity (local ENU) | $\mathbf v=[v_x,v_y,v_z]^\top$ | East, North, Up in m/s |
+| Attitude | $q=[q_1,q_2,q_3,q_4]^\top$ | Scalar first, then the $x,y,z$ quaternion components. The covariance uses three attitude errors. |
 | Drag correction factor | $c$ | Scalar, nominal 1.0, random walk |
+
+Accelerometer bias $\mathbf b_a$ is a possible future addition to the 11-component state.
 
 The attitude and velocity states we are already adding let drag act along the actual air-relative velocity vector instead of assuming vertical flight.
 
@@ -88,8 +95,8 @@ expressed in the navigation frame. Rotate the body-frame unit vector through the
 body-to-navigation rotation $R(q)$:
 
 $$
-\hat{\mathbf{z}}_b = R(q)\mathbf{e}_z,
-\qquad \mathbf{e}_z = \begin{bmatrix}0 & 0 & 1\end{bmatrix}^{\top}.
+\hat{\mathbf{z}}_b = R(q)\hat{\mathbf e}_z,
+\qquad \hat{\mathbf e}_z = \begin{bmatrix}0 & 0 & 1\end{bmatrix}^{\top}.
 $$
 
 For the normalized, scalar-first Hamilton quaternion
@@ -104,7 +111,9 @@ $$
 \end{bmatrix}.
 $$
 
-This gives thrust a direction. The motor pushes along the airframe, and the airframe isn't necessarily pointed straight up or along the velocity vector. Use the same navigation frame for $\mathbf{p}$, $\mathbf{v}$, $\mathbf{w}$, and $\mathbf{g}$. Altitude $h$ increases upward, so it increases with the vertical position in ENU and decreases with it in NED.
+The motor pushes along the airframe, which may point away from vertical or
+from the velocity vector. Express $\mathbf{p}$, $\mathbf{v}$, $\mathbf{w}$,
+and $\mathbf{g}$ in local ENU. Altitude is $h=h_{\mathrm{launch}}+p_z$.
 
 The total drag area is:
 
@@ -169,8 +178,11 @@ Static fire data defines the nominal thrust curve, but flight motors vary (grain
 
 The model is nonlinear, so the filter becomes an EKF (a UKF is an option if hand-derived Jacobians become a burden).
 
-**State propagation:** `Predict(dt, inputs)` advances the nonlinear nominal
-navigation state with RK4 over an explicit positive interval in seconds. It is
+**State propagation** uses the rate function
+`ExtendedKalmanFilter::Dynamics(state, inputs)`, which returns
+$\dot{x}=[\mathbf v,\mathbf a,\dot q,0]$ at one instant.
+`Predict(dt, inputs)` integrates those same equations with RK4 over an
+explicit positive interval in seconds. It is
 implemented as a discrete interval predictor, separate from `State` and
 `DefaultState`; applications must call it directly.
 
@@ -189,12 +201,12 @@ $$
 error covariance, and continuous intensity already mapped into error coordinates
 ($Q_{c,\mathrm{effective}}=LQ_cL^\top$). The six-matrix legacy `Init` overload
 uses the same convention. Prediction applies the discrete covariance equation
-once; it does not also integrate $\dot P$. The saved endpoint `A` is distinct
-from interval `F`, available through `GetStateTransitionMatrix()`; accumulated
-noise is available through `GetDiscreteProcessCovariance()`.
+once. `GetDynamicsJacobian()` returns the endpoint `A`.
+`GetStateTransitionMatrix()` returns the interval `F` and
+`GetDiscreteProcessCovariance()` returns the accumulated noise.
 
-The dynamics Jacobian $A = \partial \dot{x}/\partial x$ uses the notation in the
-conceptual hybrid notes below. For sufficiently small intervals,
+The continuous error Jacobian $A$ varies along the nominal trajectory.
+For sufficiently small intervals,
 $\Phi_k \approx I + A(t_k)\Delta t$ is a first-order alternative, not the
 implemented STM integration. The drag-related blocks below hold wind fixed and
 ignore the Mach dependence of both drag coefficients during differentiation;
@@ -203,14 +215,14 @@ blocks apply when $\|\mathbf{v}_r\| > 0$:
 
 $$
 \begin{aligned}
-\mathbf{a}_d &= -\frac{\rho D}{2m}\|\mathbf{v}_r\|\,\mathbf{v}_r \\
-\frac{\partial \mathbf{a}_d}{\partial \mathbf{v}} &= -\frac{\rho D}{2m}\left(\|\mathbf{v}_r\|\,I + \frac{\mathbf{v}_r\mathbf{v}_r^{\top}}{\|\mathbf{v}_r\|}\right) \\
-\frac{\partial \mathbf{a}_d}{\partial h} &= -\frac{D}{2m}\frac{d\rho}{dh}\|\mathbf{v}_r\|\,\mathbf{v}_r \\
-\frac{\partial \mathbf{a}_d}{\partial c} &= -\frac{\rho}{2m}\,C_{D,\text{body}}(M)\,A_{\text{ref}}\,\|\mathbf{v}_r\|\,\mathbf{v}_r
+\mathbf{a}_{\mathrm{drag}} &= -\frac{\rho D}{2m}\|\mathbf{v}_r\|\,\mathbf{v}_r \\
+\frac{\partial \mathbf{a}_{\mathrm{drag}}}{\partial \mathbf{v}} &= -\frac{\rho D}{2m}\left(\|\mathbf{v}_r\|\,I + \frac{\mathbf{v}_r\mathbf{v}_r^{\top}}{\|\mathbf{v}_r\|}\right) \\
+\frac{\partial \mathbf{a}_{\mathrm{drag}}}{\partial h} &= -\frac{D}{2m}\frac{d\rho}{dh}\|\mathbf{v}_r\|\,\mathbf{v}_r \\
+\frac{\partial \mathbf{a}_{\mathrm{drag}}}{\partial c} &= -\frac{\rho}{2m}\,C_{D,\text{body}}(M)\,A_{\text{ref}}\,\|\mathbf{v}_r\|\,\mathbf{v}_r
 \end{aligned}
 $$
 
-At zero air-relative speed, set $\mathbf{a}_d$ and the displayed drag Jacobian blocks to zero using their continuous limits, rather than dividing by $\|\mathbf{v}_r\| = 0$.
+At zero air-relative speed, set $\mathbf{a}_{\mathrm{drag}}$ and the displayed drag Jacobian blocks to zero using their continuous limits, rather than dividing by $\|\mathbf{v}_r\| = 0$.
 
 Attitude blocks must use the same three-component attitude-error coordinates as the covariance, including the thrust term's dependence on attitude through $\hat{\mathbf{z}}_b$ during boost.
 
@@ -218,10 +230,15 @@ Attitude blocks must use the same three-component attitude-error coordinates as 
 building firmware, then keep their formulas in ordinary compiled functions.
 `EvaluateDynamicsJacobian(nominalState, inputs)` now evaluates this proposal's
 continuous dynamics Jacobian and saves the numeric 10-by-10 `A`.
-`EvaluateAccelerometerJacobian(nominalState, inputs)` evaluates its body-frame
-specific-force Jacobian and saves the numeric 3-by-10 `H`. The nominal input has
-11 components `[p_ENU, v_ENU, q_wxyz, c]`; the matrices use 10 right-local error
-coordinates `[dp_ENU, dv_ENU, dtheta_body, dc]`. The dynamics formulas include
+`MeasurementJacobian(nominalState, inputs, model)` fills
+`NavigationMeasurementModel::jacobian` with the combined 6-by-10 matrix and
+`prediction` with the six predicted readings at the same state.
+`EvaluateAccelerometerJacobian(nominalState, inputs)` saves the last three
+rows of that matrix in `H`. The nominal input has
+11 components `[p_x, p_y, p_z, v_x, v_y, v_z, q_1, q_2, q_3, q_4, c]`.
+The matrices use 10 right-local error coordinates
+`[dp_x, dp_y, dp_z, dv_x, dv_y, dv_z, dtheta_x, dtheta_y, dtheta_z, dc]`.
+The three attitude errors use body axes. The dynamics formulas include
 thrust's attitude coupling and the gyro-driven attitude-error dynamics.
 
 Pass current values in `NavigationModelInputs`: mass, thrust, density and its
@@ -236,12 +253,12 @@ starting state's values, altitude gradients, and Mach slopes. Refresh the full
 input values from your tables at each small prediction step. There is no new
 lookup callback inside the predictor.
 
-The accelerometer model simplifies to $(T/m)\mathbf{e}_z+R(q)^\top\mathbf{a}_d$:
+The accelerometer model simplifies to $(T/m)\hat{\mathbf e}_z+R(q)^\top\mathbf{a}_{\mathrm{drag}}$:
 thrust cancels out of its attitude derivative in body coordinates. Its `H`
 therefore uses rotated drag derivatives and the right-local attitude sensitivity
 of that rotated drag. The fixed `EvaluateBarometerJacobian()` and
 `EvaluateGPSHorizontalJacobian()` wrappers save their corresponding `H` mappings.
-These standalone evaluators require active `measurementSize` to match the
+These single-sensor evaluators require active `measurementSize` to match the
 selected sensor's row count. The correction wrappers below handle changing
 sensor dimensions on the same filter instance.
 
@@ -262,11 +279,18 @@ injects the right-local attitude correction by quaternion multiplication, and
 normalizes the quaternion. It then transforms the full covariance with the
 right SO(3) reset Jacobian.
 
+`UpdateNavigation(measurements, inputs)` corrects the estimate once using
+the sensors with fresh readings at the same timestamp. Supply
+`NavigationMeasurements::values` and `covariance` in GPS East/North,
+barometer Up, body specific force X/Y/Z order. Set `hasGPS`, `hasBarometer`
+and `hasAccelerometer` for the available sensors. Position-only corrections
+use the fixed first three rows without evaluating the drag model.
+
 `UpdateBarometer(relativeAltitude, variance)`,
 `UpdateGPSHorizontal(localEN, covariance2x2)`, and
-`UpdateAccelerometer(specificForceBody, inputs, covariance3x3)` supply the
-corresponding predicted measurements and Jacobians. A successful sensor update
-switches the active `measurementSize`, `H`, and `R` to that sensor's dimensions.
+`UpdateAccelerometer(specificForceBody, inputs, covariance3x3)` each call
+`UpdateNavigation` with one sensor selected. A successful update stores
+the selected rows in `H` and sets `measurementSize` and `R` accordingly.
 Supply accelerometer model inputs at the current predicted/corrected state.
 Invalid inputs and unsuccessful calculations return a status without committing
 the candidate state and covariance. `GetState()` and `GetCovariance()` expose
@@ -353,13 +377,11 @@ tuning, replay, and hardware work remains a validation plan.
 - Team airbrake wind tunnel test report — TBD
 - Team static fire data — TBD
 
-# Hybrid EKF — Study Notes and Pseudocode
+# EKF Study Notes and Pseudocode
 
-These sections describe conceptual continuous/discrete alternatives. The selected
-implementation above produces a discrete interval state, STM, and process
-covariance, then applies the discrete covariance prediction once. It uses the
-STM-based equations here internally; direct $\dot P$ integration below is an
-alternative and is not also performed by `Predict`.
+The continuous equations describe how the rocket moves. For each discrete
+prediction step, `Predict` integrates those equations, the STM, and the
+process noise over the interval, then updates the error covariance once.
 
 ## 1. LTI vs. LTV Systems
 
@@ -385,11 +407,17 @@ $$
 
 ## 3. Nonlinear Dynamics, the Jacobian, and the Nominal Trajectory
 
-The state vector $x$ contains quantities such as position and velocity, whereas $f$ is the vector of **physics equations for their time derivatives**: $\dot{x}=f(x,u,w,t)$. We compute the dynamics Jacobian $A=\partial f/\partial x$ by differentiating each component of $f$ with respect to each state. The Jacobian is evaluated along a **nominal or estimated trajectory**, so its numerical entries can change as the rocket moves. That time-varying Jacobian is what defines the LTV error-dynamics model used by the EKF.
+The nonlinear model $\dot X=f(X,u,t)$ gives the rate of change of each
+state component. Evaluating it along the current estimate traces the
+nominal trajectory $\hat X(t)$. The Jacobian $A(t)$ describes how small
+errors evolve along that trajectory. For additive state errors this gives
 
 $$
-\boxed{A(t)=\left.\frac{\partial f}{\partial x}\right|_{\hat x(t),\,u(t),\,w=0}}
+A(t)=\left.\frac{\partial f}{\partial X}\right|_{\hat X(t),\,u(t)}.
 $$
+
+The rocket uses three local attitude errors for its four quaternion
+components. The problem setup below explains why its $A$ has 10 rows.
 
 ## 4. Nominal Trajectory: Linearized KF vs. EKF
 
@@ -403,11 +431,11 @@ $$
 
 **$P$** is the covariance of state-estimation errors, **$Q$** describes process disturbances and uncertainty in the dynamics, and **$R$** describes measurement noise from sensors. A covariance matrix has variances on its diagonal and covariances between different error components off the diagonal. For uncorrelated sensor measurement errors, $R$ is diagonal; correlated errors give nonzero off-diagonal values, which can be estimated from synchronized measurement-error data. In continuous-time dynamics, the process noise is described by a continuous-time covariance **intensity** $Q_c$, which must be accumulated over an interval to obtain discrete process covariance $Q_{d,k}$.
 
-$Q_c(t)$ is treated as a known input to covariance propagation. It may be constant or scheduled by flight phase and is chosen from modeling assumptions, test data, and tuning rather than calculated from a Jacobian. When integrating $\dot{P}=AP+PA^{\top}+LQ_cL^{\top}$ directly, process uncertainty accumulates within $P$, so no STM or separate discrete process covariance $Q_{d,k}$ is required.
+$Q_c(t)$ is treated as a known input to covariance propagation. It may be constant or scheduled by flight phase and is chosen from modeling assumptions, test data, and tuning rather than calculated from a Jacobian. `Init` receives the intensity mapped into the filter's error coordinates.
 
 ## 6. How the STM Relates to $P$, $Q$, and $R$
 
-In the EKF, the STM is **primarily used for propagating $P$** and, when discretizing continuous process noise, for calculating $Q_{d,k}$. The state covariance propagates as $P^-_{k+1}=\Phi_kP_k^+\Phi_k^T+Q_{d,k}$, where $Q_{d,k}$ represents disturbances accumulated over that interval. The same STM also maps small state deviations, but **we do not propagate the sensor noise covariance $R$ using the STM**. Alternatively, we can integrate $\dot P=AP+PA^T+LQ_cL^T$ directly and avoid explicitly calculating $\Phi$ and $Q_{d,k}$.
+In the EKF, the STM is **primarily used for propagating $P$** and, when discretizing continuous process noise, for calculating $Q_{d,k}$. The state covariance propagates as $P^-_{k+1}=\Phi_kP_k^+\Phi_k^T+Q_{d,k}$, where $Q_{d,k}$ represents disturbances accumulated over that interval. The same STM also maps small state deviations, but **we do not propagate the sensor noise covariance $R$ using the STM**.
 
 $$
 \boxed{P^-_{k+1}=\Phi_kP_k^+\Phi_k^T+Q_{d,k}}
@@ -425,222 +453,515 @@ $$
 \dot x=f(x,u,w,t),\qquad y_k=h_k(x_k,v_k)
 $$
 
-## 8. Why We Use a Hybrid EKF
+## 8. From Continuous Motion to Discrete Measurements
 
-A **hybrid (continuous-discrete) EKF** is appropriate when a rocket's dynamics evolve continuously but IMU, GPS, or barometer readings arrive at discrete times. Between measurements, we integrate the nonlinear state estimate and propagate $P$ using either its differential equation or the STM-based method. At a measurement timestamp, we evaluate $C$ and $M$, use the measurement noise covariance $R_k$, and perform a discrete Kalman correction. The measurement is **not** its expected value multiplied by $\Delta t$; instead, we compare the actual reading with the predicted reading to form a residual.
-
-$$
-\boxed{
-\begin{aligned}
-\dot{\hat x} &= f(\hat x,u,0,t), \\
-\dot P &= AP+PA^T+LQ_cL^T.
-\end{aligned}
-}
-$$
+The sensors sample the rocket at discrete times. Integrate the motion
+between timestamps and evaluate the measurement function at the time of
+the reading. The residual is the difference between the observed and
+predicted readings in the sensor's own units.
 
 $$
-\boxed{r_k=y_k-h_k(\hat x_k^-,0)}
+\boxed{r_k=y_k-h_k(\hat X_k^-,u_k,t_k)}
 $$
 
 ## 9. Discrete Measurement Correction
 
-The measurement Jacobian $C_k$ and effective measurement covariance $M_kR_kM_k^T$ determine how strongly the EKF should trust a new reading. We calculate the innovation covariance $S_k$, then the Kalman gain $K_k$, and use that gain to correct the predicted state. The covariance is also corrected because the new measurement generally reduces uncertainty in some directions. Afterward, the corrected state and covariance become the initial conditions for the next prediction interval.
+The filter weighs the residual using the predicted uncertainty and the
+sensor's noise covariance. For additive measurement noise, the code calls
+the measurement Jacobian $H_k$ and uses the per-reading covariance $R_k$.
 
 $$
-S_k=C_kP_k^-C_k^T+M_kR_kM_k^T
+S_k=H_kP_k^-H_k^\top+R_k,\qquad
+K_k=P_k^-H_k^\top S_k^{-1},\qquad
+\widehat{\delta x}_k=K_kr_k.
 $$
 
-$$
-\boxed{
-\begin{aligned}
-K_k &= P_k^-C_k^TS_k^{-1}, \\
-\hat x_k^+ &= \hat x_k^-+K_kr_k.
-\end{aligned}
-}
-$$
+The estimated error corrects the nominal state. The corrected state and
+covariance become the starting point for the next prediction.
 
 ---
 
-## Hybrid EKF Pseudocode — STM-Based Prediction
+## EKF Pseudocode
 
-The equations below use Euclidean state coordinates and assume that process noise and measurement noise are independent, with measurement noise uncorrelated with the predicted state error. Here $w$ and $v$ denote process and measurement noise; they are distinct from the wind $\mathbf{w}$ and velocity $\mathbf{v}$ in the proposal.
+### Problem setup — define the continuous-time model
 
-For the proposal's quaternion attitude, use a three-component attitude error in the covariance and derive $A$, $L$, and $C$ in those error coordinates. Inject its correction by quaternion multiplication, normalize the quaternion, then reset the attitude error and transform the covariance with the reset Jacobian. The additive state update below applies to Euclidean components; see [Solà, Sections 6.2–6.3](https://arxiv.org/pdf/1711.02508#page=64) for quaternion error injection and reset.
+**State and inputs.** The EKF stores the 11 nominal state components in this order.
 
-### Initialization
+$$
+X(t)=
+\begin{bmatrix}
+p_x \\ p_y \\ p_z \\
+v_x \\ v_y \\ v_z \\
+q_1 \\ q_2 \\ q_3 \\ q_4 \\
+c
+\end{bmatrix}
+\quad
+\begin{array}{l}
+\text{East position} \\
+\text{North position} \\
+\text{Up position} \\
+\text{East velocity} \\
+\text{North velocity} \\
+\text{Up velocity} \\
+\text{Quaternion scalar } (q_w) \\
+\text{Quaternion } x \text{ component } (q_x) \\
+\text{Quaternion } y \text{ component } (q_y) \\
+\text{Quaternion } z \text{ component } (q_z) \\
+\text{Body drag correction factor}
+\end{array}
+$$
 
-1. **Define the state vector $x$ and the continuous nonlinear dynamics:**
+The unit quaternion $q$ rotates body vectors into ENU. The rotation
+equations use $(q_w,q_x,q_y,q_z)=(q_1,q_2,q_3,q_4)$.
 
-    $$
-    \dot{x} = f(x,u,w,t).
-    $$
+The inputs $u(t)$ supply mass $m$, thrust $T$, body gyro rates
+$\boldsymbol\omega$, wind $\mathbf w$, and the current atmosphere and drag
+table values. Body $+Z$ points toward the nose.
 
-    Here $f$ is the vector of derivative equations, **NOT** the state vector $x$.
-
-2. **Define a measurement model for each sensor:**
-
-    $$
-    y = h_{\text{sensor}}(x,v,t).
-    $$
-
-3. **Derive or implement the Jacobians:**
-
-    $$
-    \begin{aligned}
-    A &= \frac{\partial f}{\partial x} && \text{dynamics Jacobian}, \\
-    L &= \frac{\partial f}{\partial w} && \text{process-noise mapping}, \\
-    C &= \frac{\partial h}{\partial x} && \text{measurement Jacobian (also called } H\text{)}, \\
-    M &= \frac{\partial h}{\partial v} && \text{measurement-noise mapping}.
-    \end{aligned}
-    $$
-
-    Evaluate each Jacobian at the applicable estimated state and noise mean. For directly additive noise with matching dimensions, $L$ or $M$ may equal $I$.
-
-4. **Define noise models:**
-
-    $$
-    \begin{aligned}
-    Q_c(t) &\quad \text{continuous-time process noise intensity}, \\
-    R_{\text{sensor}} &\quad \text{discrete measurement noise covariance for each sensor}.
-    \end{aligned}
-    $$
-
-5. **Initialize:**
-
-    $$
-    \begin{aligned}
-    \hat{x}^{+} &\quad \text{initial corrected state estimate}, \\
-    P^{+} &\quad \text{initial state-error covariance}, \\
-    t_{\text{prev}} &\quad \text{initial time}.
-    \end{aligned}
-    $$
-
-For each new sensor measurement $(y,\text{sensor\_id},t_{\text{next}})$:
-
-### Prediction: Propagate from $t_{\text{prev}}$ to $t_{\text{next}}$
-
-The noise means $\bar{w}$ and $\bar{v}$ below correspond to `w_mean` and `v_mean` in the pseudocode.
-
-6. **Initialize the interval STM and accumulated process covariance:**
-
-    $$
-    \hat{x}(t_{\text{prev}}) = \hat{x}^{+},
-    \qquad \Phi(t_{\text{prev}}) = I,
-    \qquad Q_d(t_{\text{prev}}) = 0.
-    $$
-
-7. **Numerically integrate the coupled equations to $t_{\text{next}}$:**
-
-    $$
-    \begin{aligned}
-    \dot{\hat{x}} &= f(\hat{x},u,\bar{w},t), \\
-    A(t) &= \left.\frac{\partial f}{\partial x}\right|_{\hat{x}(t),\bar{w}}, \\
-    L(t) &= \left.\frac{\partial f}{\partial w}\right|_{\hat{x}(t),\bar{w}}, \\
-    \dot{\Phi} &= A(t)\Phi, \\
-    \dot{Q}_d &= A(t)Q_d + Q_d A(t)^{\top} + L(t)Q_c(t)L(t)^{\top}.
-    \end{aligned}
-    $$
-
-    Evaluate $A(t)$ and $L(t)$ along the predicted $\hat{x}(t)$. The $Q_d$ equation accumulates the same process uncertainty represented by the interval integral involving the STM at intermediate times.
-
-8. **Obtain the predicted state and covariance at $t_{\text{next}}$:**
-
-    $$
-    \begin{aligned}
-    \hat{x}^{-} &= \hat{x}(t_{\text{next}}), \\
-    P^{-} &= \Phi P^{+}\Phi^{\top} + Q_d.
-    \end{aligned}
-    $$
-
-### Measurement Update: Apply the New Discrete Sensor Reading
-
-9. **Predict the sensor measurement:**
-
-    $$
-    \hat{y} = h_{\text{sensor}}(\hat{x}^{-},\bar{v},t_{\text{next}}).
-    $$
-
-10. **Evaluate the measurement Jacobians and choose that sensor's $R$:**
-
-    $$
-    \begin{aligned}
-    C &= \left.\frac{\partial h_{\text{sensor}}}{\partial x}\right|_{\hat{x}^{-},\bar{v},t_{\text{next}}}, \\
-    M &= \left.\frac{\partial h_{\text{sensor}}}{\partial v}\right|_{\hat{x}^{-},\bar{v},t_{\text{next}}}, \\
-    R &= R_{\text{sensor}}.
-    \end{aligned}
-    $$
-
-11. **Compute the innovation (measurement residual):**
-
-    $$
-    r = y - \hat{y}.
-    $$
-
-12. **Compute innovation covariance:**
-
-    $$
-    S = C P^{-} C^{\top} + M R M^{\top}.
-    $$
-
-13. **Calculate Kalman gain (in code, solve $S$ rather than explicitly invert):**
-
-    $$
-    K = P^{-} C^{\top} S^{-1}.
-    $$
-
-14. **Correct state:**
-
-    $$
-    \hat{x}^{+} = \hat{x}^{-} + K r.
-    $$
-
-15. **Correct covariance using the numerically robust Joseph form:**
-
-    $$
-    \begin{aligned}
-    J &= I - K C, \\
-    P^{+} &= J P^{-} J^{\top} + K\left(M R M^{\top}\right)K^{\top}.
-    \end{aligned}
-    $$
-
-16. **Set $t_{\text{prev}} = t_{\text{next}}$ and repeat for the next sensor measurement.**
-
-## Alternative Pseudocode — Direct Covariance Integration
-
-Instead of prediction steps 6–8, integrate the state and covariance together, starting from $\hat{x}(t_{\text{prev}}) = \hat{x}^{+}$ and $P(t_{\text{prev}}) = P^{+}$:
+**Dynamics vector $f$.** First compute air-relative velocity, effective drag
+area, and drag acceleration using the current state and inputs.
 
 $$
 \begin{aligned}
-\dot{\hat{x}} &= f(\hat{x},u,\bar{w},t), \\
-A(t) &= \left.\frac{\partial f}{\partial x}\right|_{\hat{x}(t),\bar{w}}, \\
-L(t) &= \left.\frac{\partial f}{\partial w}\right|_{\hat{x}(t),\bar{w}}, \\
-\dot{P} &= A(t)P + P A(t)^{\top} + L(t)Q_c(t)L(t)^{\top}.
+\mathbf v_r &= \mathbf v-\mathbf w, \qquad
+D = c\,C_{D,\mathrm{body}} A_{\mathrm{ref}} + C_{D,\mathrm{ab}} A_{\mathrm{ab}}, \\
+\mathbf{a}_{\mathrm{drag}} &= -\frac{\rho D}{2m}\|\mathbf v_r\|\,\mathbf v_r.
 \end{aligned}
 $$
 
-Evaluate $A(t)$ and $L(t)$ along the predicted state trajectory.
+**Quaternion dynamics (entries 7–10 of $f$).** The gyro supplies the
+calibrated angular rates $\boldsymbol\omega=[\omega_x,\omega_y,\omega_z]^\top$
+about the rocket's body axes in rad/s. If starting with raw readings, subtract
+the gyro bias once before passing the rates to the filter. The current state
+does not estimate gyro bias.
 
-At $t_{\text{next}}$:
+For our scalar-first, body-to-ENU quaternion, the Hamilton product
+$q\otimes(0,\boldsymbol\omega)$ gives the following rate equation.
 
 $$
-\hat{x}^{-} = \hat{x}(t_{\text{next}}),
-\qquad P^{-} = P(t_{\text{next}}).
+\dot q = \frac12 \Omega(\boldsymbol\omega)q
+= \frac12
+\begin{bmatrix}
+0 & -\omega_x & -\omega_y & -\omega_z \\
+\omega_x & 0 & \omega_z & -\omega_y \\
+\omega_y & -\omega_z & 0 & \omega_x \\
+\omega_z & \omega_y & -\omega_x & 0
+\end{bmatrix}
+\begin{bmatrix}q_1\\q_2\\q_3\\q_4\end{bmatrix}.
 $$
 
-Then use the SAME discrete measurement update (steps 9–16).
-Do not apply both covariance prediction methods over the same interval.
+Expanding the four rows gives the derivatives used by RK4.
+
+$$
+\begin{aligned}
+\dot q_1 &= \tfrac12(-q_2\omega_x-q_3\omega_y-q_4\omega_z),\\
+\dot q_2 &= \tfrac12( q_1\omega_x+q_3\omega_z-q_4\omega_y),\\
+\dot q_3 &= \tfrac12( q_1\omega_y+q_4\omega_x-q_2\omega_z),\\
+\dot q_4 &= \tfrac12( q_1\omega_z+q_2\omega_y-q_3\omega_x).
+\end{aligned}
+$$
+
+The predictor normalizes the quaternion at each RK4 stage and at the end
+of the step. The updated attitude determines the thrust direction
+$R(q)\hat{\mathbf e}_z$ in ENU.
+
+**Drag correction (entry 11 of $f$).** The nominal $c$ stays constant
+during prediction. Process noise lets its uncertainty grow.
+
+The function `Dynamics(X, inputs)` returns the instantaneous rates that RK4
+integrates. With $\hat{\mathbf e}_z=[0,0,1]^\top$ and $\mathbf g=[0,0,-9.81]^\top$,
+the nominal equations of motion are
+
+$$
+\boxed{
+\dot X(t) = f(X(t),u(t),t) =
+\begin{bmatrix}
+\dot{\mathbf p} \\ \dot{\mathbf v} \\ \dot q \\ \dot c
+\end{bmatrix}
+=
+\begin{bmatrix}
+\mathbf v \\
+\mathbf g + \frac{T}{m}R(q)\hat{\mathbf e}_z + \mathbf{a}_{\mathrm{drag}} \\
+\frac12 q\otimes(0,\boldsymbol\omega) \\
+0
+\end{bmatrix}}
+$$
+
+**Measurement vector $Y$ and measurement function $h$.** At time $t_k$,
+$Y_k$ contains the sensor readings, $h$ gives the ideal readings for a
+given state and inputs, and $\nu_k$ represents measurement noise.
+
+$$
+\boxed{Y_k=h(X(t_k),u(t_k),t_k)+\nu_k}
+$$
+
+Write $(x,y,z)=(p_x,p_y,p_z)$ for position in ENU. GPS measures $x$ and
+$y$, and the barometer measures $z$ relative to launch. In the last three
+rows, $\ddot x_{\mathrm{accel}},\ddot y_{\mathrm{accel}},\ddot z_{\mathrm{accel}}$
+denote the accelerometer's **body-frame specific force** readings.
+With $\tilde{\mathbf a}_{\mathrm{drag}}=R(q)^\top\mathbf a_{\mathrm{drag}}$,
+the six measurement channels at $t_k$ are
+
+$$
+\underbrace{
+\begin{bmatrix}
+x_{\mathrm{GPS}} \\
+y_{\mathrm{GPS}} \\
+z_{\mathrm{baro}} \\
+\ddot x_{\mathrm{accel}} \\
+\ddot y_{\mathrm{accel}} \\
+\ddot z_{\mathrm{accel}}
+\end{bmatrix}}_{Y_k}
+=
+\underbrace{
+\begin{bmatrix}
+x \\
+y \\
+z \\
+\tilde a_{\mathrm{drag},x} \\
+\tilde a_{\mathrm{drag},y} \\
+\tilde a_{\mathrm{drag},z}+T/m
+\end{bmatrix}}_{h(X_k,u_k,t_k)}
++
+\underbrace{
+\begin{bmatrix}
+\nu_{\mathrm{GPS},x} \\
+\nu_{\mathrm{GPS},y} \\
+\nu_{\mathrm{baro}} \\
+\nu_{\mathrm{accel},x} \\
+\nu_{\mathrm{accel},y} \\
+\nu_{\mathrm{accel},z}
+\end{bmatrix}}_{\nu_k}.
+$$
+
+The unsubscripted double dots are the second derivatives of ENU position.
+To predict the accelerometer reading, subtract gravity from that acceleration
+and rotate the result into the body frame.
+
+$$
+h_{\mathrm{accel}}(X,u)
+= R(q)^\top\left(
+\begin{bmatrix}\ddot x\\\ddot y\\\ddot z\end{bmatrix}-\mathbf g
+\right)
+= \frac{T}{m}\hat{\mathbf e}_z+\tilde{\mathbf a}_{\mathrm{drag}}.
+$$
+
+**Where the gyro readings go.** The gyro measures angular rates
+$(\omega_x,\omega_y,\omega_z)$ about the body axes. These generally differ
+from the time derivatives of Euler roll, pitch, and yaw. The EKF uses all
+three rates in $u_k$ to propagate the quaternion through $f$. They therefore
+do not add three more rows to the correction vector $Y_k$.
+
+The EKF can process any combination of sensors reporting at the same time.
+Use rows 1–2 for GPS, row 3 for the barometer and rows 4–6 for the accelerometer.
+
+### Dynamics Jacobian $A$ and combined measurement Jacobian $H$
+
+Both matrices use the same ten error columns. The four quaternion components
+in $X$ contribute three small rotations about the body axes.
+
+$$
+\delta x^\top =
+\begin{bmatrix}
+\delta p_x & \delta p_y & \delta p_z &
+\delta v_x & \delta v_y & \delta v_z &
+\delta\theta_x & \delta\theta_y & \delta\theta_z & \delta c
+\end{bmatrix}.
+$$
+
+**Values shared by both matrices.** At the current nominal state, let
+$\mathbf r=\mathbf v-\mathbf w$ be the air-relative velocity in ENU,
+$s=\|\mathbf r\|$ the airspeed, $a$ the speed of sound, $M=s/a$ the Mach
+number, and $\tau=T/m$ the thrust acceleration. The rotation $R$ maps body
+vectors into ENU, so $R_{xy}$ gives the ENU $x$ component of the body $y$ axis.
+
+$$
+R(q)=
+\begin{bmatrix}
+1-2(q_3^2+q_4^2)&2(q_2q_3-q_1q_4)&2(q_2q_4+q_1q_3)\\
+2(q_2q_3+q_1q_4)&1-2(q_2^2+q_4^2)&2(q_3q_4-q_1q_2)\\
+2(q_2q_4-q_1q_3)&2(q_3q_4+q_1q_2)&1-2(q_2^2+q_3^2)
+\end{bmatrix}.
+$$
+
+Write $\mathbf a_{\mathrm{drag}}=-\kappa\mathbf r$. The drag tables supply
+the Mach slopes in $D_M$, and the atmosphere supplies the altitude slopes
+$\rho_z=\partial\rho/\partial p_z$ and $a_z=\partial a/\partial p_z$.
+
+$$
+D_M=c A_{\mathrm{ref}}\frac{\partial C_{D,\mathrm{body}}}{\partial M}
++\frac{\partial(C_{D,\mathrm{ab}}A_{\mathrm{ab}})}{\partial M}.
+$$
+
+For $s>0$, compute these four scalars once per evaluation.
+
+$$
+\begin{aligned}
+\kappa &= \frac{\rho D s}{2m}, &
+\lambda &= \frac{1}{s}\frac{\partial\kappa}{\partial s}
+= \frac{\rho}{2m}\left(\frac{D}{s}+\frac{D_M}{a}\right),\\
+\kappa_z &= \frac{\partial\kappa}{\partial p_z}
+= \frac{s}{2m}\left(\rho_z D-\rho D_M M\frac{a_z}{a}\right), &
+\kappa_c &= \frac{\partial\kappa}{\partial c}
+= \frac{\rho s}{2m} C_{D,\mathrm{body}} A_{\mathrm{ref}}.
+\end{aligned}
+$$
+
+At zero airspeed, skip the division by $s$ and set every drag contribution
+in both matrices to zero.
+
+**Dynamics Jacobian $A$ ($10\times10$).** The rows follow the order of
+$\delta\dot x$. Rows 4–6 show how altitude, velocity, tilt and the drag
+correction change the predicted ENU acceleration. The body gyro rates
+$\omega_x,\omega_y,\omega_z$ determine rows 7–9.
+
+$$
+\small
+A =
+\begin{bmatrix}
+0&0&0&1&0&0&0&0&0&0\\
+0&0&0&0&1&0&0&0&0&0\\
+0&0&0&0&0&1&0&0&0&0\\
+0&0&-\kappa_z r_x&-\kappa-\lambda r_x^2&-\lambda r_x r_y&-\lambda r_x r_z&-\tau R_{xy}&\tau R_{xx}&0&-\kappa_c r_x\\
+0&0&-\kappa_z r_y&-\lambda r_y r_x&-\kappa-\lambda r_y^2&-\lambda r_y r_z&-\tau R_{yy}&\tau R_{yx}&0&-\kappa_c r_y\\
+0&0&-\kappa_z r_z&-\lambda r_z r_x&-\lambda r_z r_y&-\kappa-\lambda r_z^2&-\tau R_{zy}&\tau R_{zx}&0&-\kappa_c r_z\\
+0&0&0&0&0&0&0&\omega_z&-\omega_y&0\\
+0&0&0&0&0&0&-\omega_z&0&\omega_x&0\\
+0&0&0&0&0&0&\omega_y&-\omega_x&0&0\\
+0&0&0&0&0&0&0&0&0&0
+\end{bmatrix}.
+$$
+
+For example, $a_{\mathrm{drag},x}=-\kappa r_x$ changes with $v_x$ through
+both $\kappa$ and $r_x$. That gives $A_{44}=-\kappa-\lambda r_x^2$.
+Changing $v_y$ only affects $\kappa$ in that same row, giving
+$A_{45}=-\lambda r_x r_y$.
+
+**Combined measurement Jacobian $H$ ($6\times10$).** Stack the rows in
+the order of $Y_k$ with GPS $x,y$ first, barometer $z$ next, then body
+accelerometer $x,y,z$. Let $\mathbf b=R^\top\mathbf r$ be the air-relative
+velocity in body coordinates, so $\tilde{\mathbf a}_{\mathrm{drag}}=-\kappa\mathbf b$.
+
+$$
+\small
+H =
+\begin{bmatrix}
+1&0&0&0&0&0&0&0&0&0\\
+0&1&0&0&0&0&0&0&0&0\\
+0&0&1&0&0&0&0&0&0&0\\
+0&0&-\kappa_z b_x&-\kappa R_{xx}-\lambda b_x r_x&-\kappa R_{yx}-\lambda b_x r_y&-\kappa R_{zx}-\lambda b_x r_z&0&\kappa b_z&-\kappa b_y&-\kappa_c b_x\\
+0&0&-\kappa_z b_y&-\kappa R_{xy}-\lambda b_y r_x&-\kappa R_{yy}-\lambda b_y r_y&-\kappa R_{zy}-\lambda b_y r_z&-\kappa b_z&0&\kappa b_x&-\kappa_c b_y\\
+0&0&-\kappa_z b_z&-\kappa R_{xz}-\lambda b_z r_x&-\kappa R_{yz}-\lambda b_z r_y&-\kappa R_{zz}-\lambda b_z r_z&\kappa b_y&-\kappa b_x&0&-\kappa_c b_z
+\end{bmatrix}.
+$$
+
+Thrust appears in $A$ because tilting the rocket changes its thrust direction
+in ENU. In the body frame the predicted $z$ accelerometer reading is
+$T/m-\kappa b_z$. The inputs $T$ and $m$ are fixed when differentiating
+with respect to the state, so $T/m$ contributes zero to $H$.
+
+The matrix above shows all six channels at one nominal state. At each
+correction the EKF selects the rows for the sensors that reported.
+
+### Convert the Jacobians to discrete time — $F_k$ and $H_k$
+
+**From $A(t)$ to $F_k$.** The dynamics Jacobian describes how fast a
+small state error changes. The state transition matrix (STM) describes
+how that error evolves over the entire interval from $t_k$ to $t_{k+1}$.
+With process noise omitted for this derivation,
+
+$$
+\delta\dot x(t)=A(t)\delta x(t),\qquad
+\delta x(t)=\Phi(t,t_k)\,\delta x(t_k).
+$$
+
+At the start of each interval the error maps to itself, so the STM starts
+at the $10\times10$ identity. Differentiate the second equation with
+respect to $t$ to obtain the equation that RK4 integrates in Step 2.
+
+$$
+\frac{d}{dt}\Phi(t,t_k)=A(t)\Phi(t,t_k),\qquad
+\Phi(t_k,t_k)=I_{10}.
+$$
+
+The integral gives the **change** in the STM. Add its starting value
+to get the full transition.
+
+$$
+\boxed{
+F_k=\Phi(t_{k+1},t_k)
+=I_{10}+\int_{t_k}^{t_{k+1}} A(\tau)\Phi(\tau,t_k)\,d\tau
+}
+$$
+
+RK4 evaluates $A$ along the predicted trajectory. The resulting $F_k$
+maps $\delta x_k$ to $\delta x_{k+1}$ and propagates $P$ in Step 3.
+
+**From $C(t)$ to the discrete measurement Jacobian $H_k$.** In the
+notation of the study notes, $C(t)$ is the measurement Jacobian $H$
+above evaluated along the nominal trajectory. It tells us how a small
+state error changes the predicted sensor readings at that instant.
+
+$$
+C(t)=\left.
+\frac{\partial h(\hat X(t)\oplus\delta x,u(t),t)}
+     {\partial\delta x}
+\right|_{\delta x=0}.
+$$
+
+Here $\oplus$ adds the position, velocity and drag errors and applies
+the small body rotation as $\hat q\otimes\mathrm{Exp}(\delta\boldsymbol\theta)$.
+This gives ten error columns for the eleven nominal state components.
+
+At the sample time $t_k$, use the estimate just before the correction.
+
+$$
+\boxed{H_k=\left.C(t)\right|_{t=t_k}=H(\hat X_k^-,u_k,t_k)}
+$$
+
+For all six channels in $Y_k$, the evaluation bar applies to every entry.
+
+$$
+\small
+H_k=\left.
+\begin{bmatrix}
+1&0&0&0&0&0&0&0&0&0\\
+0&1&0&0&0&0&0&0&0&0\\
+0&0&1&0&0&0&0&0&0&0\\
+0&0&-\kappa_z b_x&-\kappa R_{xx}-\lambda b_x r_x&-\kappa R_{yx}-\lambda b_x r_y&-\kappa R_{zx}-\lambda b_x r_z&0&\kappa b_z&-\kappa b_y&-\kappa_c b_x\\
+0&0&-\kappa_z b_y&-\kappa R_{xy}-\lambda b_y r_x&-\kappa R_{yy}-\lambda b_y r_y&-\kappa R_{zy}-\lambda b_y r_z&-\kappa b_z&0&\kappa b_x&-\kappa_c b_y\\
+0&0&-\kappa_z b_z&-\kappa R_{xz}-\lambda b_z r_x&-\kappa R_{yz}-\lambda b_z r_y&-\kappa R_{zz}-\lambda b_z r_z&\kappa b_y&-\kappa b_x&0&-\kappa_c b_z
+\end{bmatrix}
+\right|_{\hat X_k^-,\,u_k,\,t_k}.
+$$
+
+For example, the first GPS entry stays $1$. The body $z$ accelerometer
+entry in the $v_z$ column becomes
+$(H_k)_{6,6}=-\kappa_k R_{zz,k}-\lambda_k b_{z,k}r_{z,k}$.
+Compute these values from the predicted attitude, air-relative velocity
+and drag model at $t_k$.
+
+In Step 4, use rows 1–2 for GPS, row 3 for the barometer or rows 4–6
+for the accelerometer. For sensor $s$, the selected rows $H_{s,k}$ map
+the ten state errors to the expected change in its reading.
+
+$$
+y_{s,k}-h_s(\hat X_k^-,u_k,t_k)
+\approx H_{s,k}\,\delta x_k^-+\nu_{s,k}.
+$$
+
+Each reading samples a single instant, so $H_k$ needs no integration or
+factor of $\Delta t$. For a reading at the end of the interval covered
+by $F_k$, use $H_{k+1}$.
+
+### Step 1 — Initialize the filter
+
+Call `Init(X0, P0, effectiveQc)` with the starting estimate, its error
+covariance, and the continuous process-noise intensity $Q_{\mathrm{eff}}=LQ_cL^\top$.
+Set $t_{\mathrm{prev}}=t_0$. Assume zero-mean process and measurement noise
+that are independent of each other, with each new reading's noise
+uncorrelated with the predicted error.
+
+### Step 2 — Predict the state and STM
+
+For each prediction interval, set $\Delta t=t_{\mathrm{next}}-t_{\mathrm{prev}}$.
+Call `Predict(dt, inputs)` once for that positive interval. Start with
+$\hat X(t_{\mathrm{prev}})=\hat X^+$, $\Phi(t_{\mathrm{prev}})=I_{10}$,
+and $Q_d(t_{\mathrm{prev}})=0$. At every RK4 stage, evaluate $f$ and $A$
+at the same nominal state and integrate
+
+$$
+\begin{aligned}
+\dot{\hat X} &= f(\hat X,u,t), \\
+\dot\Phi &= A(t)\Phi, \\
+\dot Q_d &= A(t)Q_d + Q_d A(t)^\top + Q_{\mathrm{eff}}.
+\end{aligned}
+$$
+
+At the end of the interval, take $\hat X^-=\hat X(t_{\mathrm{next}})$,
+$F_k=\Phi(t_{\mathrm{next}})$, and $Q_{d,k}=Q_d(t_{\mathrm{next}})$.
+
+### Step 3 — Predict the error covariance
+
+`Predict` uses the interval STM and accumulated noise once to compute
+
+$$
+P^- = F_k P^+ F_k^\top + Q_{d,k}.
+$$
+
+Advance $t_{\mathrm{prev}}$ to $t_{\mathrm{next}}$. If no measurement is
+available, carry the prediction forward as the next starting estimate.
+
+### Step 4 — Predict the sensor reading
+
+At the measurement timestamp, `UpdateNavigation` uses the following
+selection. Here $I$ lists the fresh rows, numbered from 1 as in $Y_k$.
+
+```text
+I = rows for fresh sensors in GPS, barometer, accelerometer order
+if I is empty, skip correction
+if accelerometer is fresh:
+    H_full, y_hat_full = MeasurementJacobian(X_minus, inputs)
+else:
+    use the fixed position rows of H_full and the position in X_minus
+y     = Y[I]
+y_hat = y_hat_full[I]
+H     = H_full[I, :]
+R_s   = R_full[I, I]    # select both rows and columns
+UpdateEKF(y, y_hat, H, R_s)
+```
+
+For example, GPS and accelerometer together use rows 1, 2, 4, 5 and 6.
+Their correction uses a $5\times10$ Jacobian and a $5\times5$ covariance.
+
+### Step 5 — Correct the estimate and covariance
+
+Compute the residual $r$, innovation covariance $S$, Kalman gain $K$, and
+estimated error $\widehat{\delta x}$.
+
+$$
+\begin{aligned}
+r &= y-\hat y, & S &= H P^- H^\top + R_s, \\
+S K^\top &= H P^-, & \widehat{\delta x} &= K r.
+\end{aligned}
+$$
+
+Solve the system for $K^\top$. Add the position, velocity, and drag
+corrections directly. Apply the body-axis rotation on the right of the
+predicted quaternion and normalize the result.
+Use the Joseph covariance update, then reset the attitude error about the
+corrected quaternion with the right Jacobian $J_r$.
+
+$$
+\begin{aligned}
+\hat{\mathbf p}^+ &= \hat{\mathbf p}^-+\widehat{\delta\mathbf p}, \qquad
+\hat{\mathbf v}^+ = \hat{\mathbf v}^-+\widehat{\delta\mathbf v}, \\
+\hat q^+ &= \operatorname{normalize}\!\left(\hat q^-\otimes\mathrm{Exp}(\widehat{\delta\boldsymbol\theta})\right), \qquad
+\hat c^+ = \hat c^-+\widehat{\delta c}, \\
+J &= I_{10}-KH, \qquad P_{\mathrm{Joseph}}=JP^-J^\top+KR_sK^\top, \\
+G &= \operatorname{diag}(I_6,J_r(\widehat{\delta\boldsymbol\theta}),1), \\
+P^+ &= G P_{\mathrm{Joseph}} G^\top.
+\end{aligned}
+$$
+
+For another independent reading at the same timestamp, repeat steps 4–5
+using the latest corrected estimate and covariance. Advance time again
+only when the next prediction interval begins. See
+[Solà, Sections 6.2–6.3](https://arxiv.org/pdf/1711.02508#page=64)
+for quaternion error injection and reset.
 
 ## Ground-Precomputed STMs vs. Onboard Prediction
 
 For our nonlinear rocket, ground precomputation would store interval STMs $\bar{\Phi}_k$ and matching process covariances $\bar{Q}_{d,k}$ along a simulated reference trajectory $\bar{x}(t)$. This reduces onboard computation but requires storage and alignment with the actual prediction interval and flight phase. Each stored STM describes local errors around that reference, rather than a universal transition for every possible flight.
 
-**If we precompute only the covariance transitions, the nonlinear state prediction still runs onboard:**
+Both approaches integrate the nonlinear state onboard when only the covariance
+transitions are precomputed.
 
-| EKF calculation | Ground-precomputed covariance transitions | Alternative onboard direct covariance integration |
+| EKF calculation | Ground-precomputed covariance transitions | Onboard STM prediction |
 | --- | --- | --- |
-| State prediction | Integrate $\dot{\hat{x}}=f(\hat{x},u,0,t)$ from the latest corrected estimate. | Integrate the same nonlinear equations from the latest corrected estimate. |
-| Covariance prediction | Use $P_{k+1}^{-}=\bar{\Phi}_k P_k^{+}\bar{\Phi}_k^{\top}+\bar{Q}_{d,k}$. | Integrate $\dot{P}=AP+PA^{\top}+LQ_cL^{\top}$, evaluating $A$ and $L$ along the predicted trajectory. |
-| Measurement correction | Use the same correction equations, but the stored transitions determine the predicted $P$ entering the gain calculation. | Use the same correction equations with the integrated $P$. |
+| State prediction | Integrate $f$ from the latest corrected estimate. | Integrate the same $f$ from the latest corrected estimate. |
+| Covariance prediction | Use $\bar\Phi_k$ and $\bar Q_{d,k}$ from the planned flight. | Compute $F_k$ and $Q_{d,k}$ along the current predicted trajectory. |
+| Measurement correction | Use $P^-$ from the stored transitions to calculate the gain. | Use $P^-$ from the onboard transitions to calculate the gain. |
 
 Thus, storing an STM alone does not eliminate integration of our nonlinear state equations. To replace that state integration too, we would also need the reference states and a local prediction of deviations. With the reference input schedule and Euclidean state components, this gives:
 
@@ -665,34 +986,13 @@ For $\beta=0.001\,\mathrm{m}^{-1}$ and $c=1$, a reference speed of $100\,\mathrm
 
 **How the estimates can diverge:** an inaccurate transition or noise accumulation can make $P^{-}$ too small or too large. Since $P^{-}$ enters the innovation covariance and Kalman gain, underestimated uncertainty can weaken useful measurement corrections, while overestimated uncertainty can overweight noisy readings. Those different corrections change the next starting state, so estimates can separate even when both methods still integrate the nonlinear mean onboard. Replacing the mean prediction with the fixed-reference approximation adds another source of prediction error. Repeated errors can produce growing state error or a covariance that understates the actual error; divergence is possible, not inevitable. The sensor covariance $R$ is still selected for each update and is not propagated by the STM.
 
-Both onboard STM integration and the direct covariance integration alternative
-follow the latest corrected state, including the current estimate of $c$. They
-still need accurate physics, suitable noise tuning, and an integration timestep
-that meets accuracy and loop-time requirements. Both require repeated
-model/Jacobian evaluations and temporary buffers. Precomputation is not
-inherently less accurate: for a genuinely known LTV system, exact interval STMs
-remain valid across initial-state changes; the additional concern here is
-linearizing our nonlinear rocket around a different reference flight.
+Onboard prediction updates the STM as the estimated flight path changes.
+This requires repeated model and Jacobian evaluations. For a known LTV
+system, exact interval STMs remain valid across initial-state changes.
+For the nonlinear rocket, accuracy depends on how closely the reference
+flight matches the actual trajectory.
 
-## Discrete-Time EKF Option
-
-The current `Predict(dt, inputs)` implementation supplies this interval workflow
-by RK4 state/STM/noise integration. The equations below explain the general
-discrete formulation and retain the same right-local error-coordinate convention.
-
-A discrete-time EKF can replace prediction steps 6–8 once we discretize our continuous dynamics over $\Delta t$. First construct a nonlinear next-state function $f_{d,k}$ from the continuous rate equations with zero process noise; this function may perform numerical integration such as RK4. In Euclidean state coordinates, prediction becomes:
-
-$$
-\begin{aligned}
-\hat{x}_{k+1}^{-} &= f_{d,k}(\hat{x}_k^{+},u_k), \\
-F_k &= \left.\frac{\partial f_{d,k}}{\partial x}\right|_{\hat{x}_k^{+},u_k}, \\
-P_{k+1}^{-} &= F_k P_k^{+} F_k^{\top} + Q_{d,k}.
-\end{aligned}
-$$
-
-Accelerometer readings enter the measurement update to help correct $c$, the multiplier on the body $C_D$ table, rather than driving state propagation. Lookup tables supply model values; position, velocity, and attitude still need to be advanced over time. One simple discretization holds the physics-computed acceleration $\mathbf{a}_k$ constant over $\Delta t$ and uses $\mathbf{p}_{k+1}^{-}=\mathbf{p}_k^{+}+\mathbf{v}_k^{+}\Delta t+\tfrac12\mathbf{a}_k\Delta t^2$ and $\mathbf{v}_{k+1}^{-}=\mathbf{v}_k^{+}+\mathbf{a}_k\Delta t$, while attitude advances using gyro rates; RK4 can instead integrate the full nonlinear rates. The random-walk state's predicted mean stays $\hat{c}_{k+1}^{-}=\hat{c}_k^{+}$, with drift uncertainty accumulated through process noise.
-
-### Simple Example: A Car Speeding Up
+## Example
 
 Imagine tracking only the speed of a car that starts at **0 m/s** and gains
 **2 m/s every second**. Hybrid and discrete prediction describe that same motion
@@ -731,9 +1031,3 @@ the state and covariance prediction are expressed, rather than an inherent
 accuracy difference. For our nonlinear rocket, a discrete next-state function
 can itself perform RK4 integration; matching state transitions and accumulated
 process noise can make its sampled predictions equivalent to the hybrid form.
-
-Choose the full-state prediction $f_{d,k}$ before deriving its error transition
-$F_k$. Discretize process noise too: obtain $Q_{d,k}$ from the accumulated-noise
-integral in study-note Section 6, rather than substituting $Q_c$ unchanged. Reuse
-measurement-update steps 9–16 and the quaternion error conventions above,
-deriving $F_k$ in the same error coordinates as $P$.

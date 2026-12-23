@@ -10,7 +10,7 @@ replacement for the source.
 
 - Created: **2026-10-06** (America/New_York).
 - Created by: Divyansh Srivastava
-- Last updated: **2026-12-05**.
+- Last updated: **2026-12-22**.
 - Last updated by: OpenAI Codex (AI agent).
 - Initial review: library version **0.2.1**, repository commit **9664ffe**.
 
@@ -34,6 +34,8 @@ affected sections and record that update in the same change.
 | 2026-11-30 | OpenAI Codex (AI agent) | Replaced EKF function-pointer and automatic-differentiation APIs with numeric A/H setters, direct symbolic-generated function calls, and conversion of supplied nominal sensor Jacobians into error coordinates. |
 | 2026-11-30 | OpenAI Codex (AI agent) | Added compiled navigation dynamics and accelerometer Jacobian evaluators, current physics inputs and gradients, and fixed barometer/GPS evaluator wrappers without callbacks. |
 | 2026-12-05 | OpenAI Codex (AI agent) | Implemented and documented navigation EKF initialization, RK4 interval state/STM/process-noise prediction, sensor and general measurement corrections, Joseph covariance correction with quaternion error reset, and explicit measurement-noise discretization. |
+| 2026-12-22 | OpenAI Codex (AI agent) | Exposed the nominal state derivative through ExtendedKalmanFilter::Dynamics and shared the force and state-rate equations with RK4. |
+| 2026-12-22 | OpenAI Codex (AI agent) | Documented the combined six-channel measurement prediction and Jacobian, fresh sensor selection, and covariance selection in UpdateNavigation. |
 
 ## What Astra is and how it reaches the flight computer
 
@@ -254,8 +256,11 @@ implemented. `Init(x0, P0, effectiveQc)` takes an 11-component nominal state,
 a 10-by-10 error covariance, and a 10-by-10 continuous process-noise intensity
 already mapped into right-local error coordinates (`L Qc L^T`). The legacy
 six-matrix initialization is also implemented with that same noise convention.
-Call `Predict(dt, inputs)` with a positive interval in seconds; there is no
-implicit/default timestep.
+Call `Predict(dt, inputs)` with a positive interval in seconds.
+The static `ExtendedKalmanFilter::Dynamics(state, inputs)` evaluates the same
+11 nominal rates `[v_ENU, a_ENU, qDot_wxyz, 0]` as RK4 without initializing or
+advancing a filter. It requires a unit quaternion and current force inputs,
+skips Jacobian calculations, and returns an empty vector on invalid input.
 
 Prediction advances the nonlinear nominal state, interval STM `F`, and
 accumulated process covariance `Qd` together with RK4, starting each interval
@@ -275,12 +280,20 @@ injection, quaternion normalization, and a full covariance transformation with
 the right SO(3) reset Jacobian. Invalid inputs or unsuccessful calculations
 return a numx status code without committing the candidate state/covariance.
 
+`MeasurementJacobian(state, inputs, model)` fills a caller-owned
+`NavigationMeasurementModel` with the 6-by-10 `jacobian` and six-component
+`prediction` in GPS East/North, barometer Up, body specific force X/Y/Z order.
+`UpdateNavigation(measurements, inputs)` accepts a `NavigationMeasurements`
+with `values` and `covariance` in that order. Set `hasGPS`, `hasBarometer` and
+`hasAccelerometer` for fresh readings at one timestamp. The correction selects
+the corresponding rows and both covariance axes, preserving cross-covariances.
+Position-only updates skip the force model. Skip the call if no sensor is fresh.
+
 `UpdateBarometer(relativeAltitude, variance)`,
 `UpdateGPSHorizontal(localEN, covariance2x2)`, and
-`UpdateAccelerometer(specificForceBody, inputs, covariance3x3)` compute their
-measurement predictions and Jacobians from the current state. One filter can
-process all three: a successful correction switches active `measurementSize`,
-`H`, and `R` to the sensor's row count. Supply per-sample sensor covariance
+`UpdateAccelerometer(specificForceBody, inputs, covariance3x3)` call the
+same update for one sensor. A successful correction switches `measurementSize`,
+`H`, and `R` to the selected rows. Supply per-sample sensor covariance
 directly. `DiscretizeMeasurementNoise(V, averagingInterval, Rd)` only converts
 continuous white-noise intensity to covariance of an average, `V / interval`;
 the averaging window is not automatically the prediction timestep.
@@ -318,8 +331,8 @@ getters expose the saved `A` and `H`. The former function-pointer and AD helpers
 have been removed.
 
 `A` must be a positive-size square matrix in continuous error coordinates.
-`H` has active `measurementSize` rows (3 for accelerometer, 1 for barometer,
-2 for GPS), and both matrices must use the same error-column count once stored.
+`H` has active `measurementSize` rows (2 for GPS, 1 for barometer, 3 for
+accelerometer, 6 for all), and both matrices must use the same error-column count once stored.
 After navigation initialization this count is 10, separate from nominal
 `stateSize` 11. Invalid dimensions or nonfinite values return a numx status code
 and leave the saved matrix unchanged. Supply the covariance's error-coordinate

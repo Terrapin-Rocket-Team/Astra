@@ -9,7 +9,7 @@ namespace astra {
 
 class ExtendedKalmanFilter {
 public:
-    /** Supply local physics values and signed table gradients for navigation Jacobians. */
+    /** Supply local physics values and signed table gradients for navigation dynamics and Jacobians. */
     struct NavigationModelInputs {
         double mass = 0;
         double thrust = 0;
@@ -24,6 +24,21 @@ public:
         double airbrakeDragAreaMachSlope = 0;
         Eigen::Vector3d windENU = Eigen::Vector3d::Zero();
         Eigen::Vector3d bodyRates = Eigen::Vector3d::Zero();
+    };
+
+    // Rows 0-1 are GPS East/North, row 2 is barometric Up, and rows 3-5 are body specific force.
+    struct NavigationMeasurementModel {
+        Eigen::Matrix<double, 6, 10> jacobian;
+        Eigen::Matrix<double, 6, 1> prediction;
+    };
+
+    // Set only the flags for new readings at this timestamp, using the same row order for values and covariance.
+    struct NavigationMeasurements {
+        bool hasGPS = false;
+        bool hasBarometer = false;
+        bool hasAccelerometer = false;
+        Eigen::Matrix<double, 6, 1> values = Eigen::Matrix<double, 6, 1>::Zero();
+        Eigen::Matrix<double, 6, 6> covariance = Eigen::Matrix<double, 6, 6>::Zero();
     };
 
     int measurementSize;
@@ -42,6 +57,9 @@ public:
                        const Eigen::MatrixXd &A_in, const Eigen::MatrixXd &H_in,
                        const Eigen::MatrixXd &R_in, const Eigen::MatrixXd &Q_in);
 
+    // Step 2 returns the nonlinear state derivative for integration, or an empty vector if the state or physics inputs are invalid.
+    static Eigen::VectorXd Dynamics(const Eigen::VectorXd &state, const NavigationModelInputs &inputs);
+
     // Steps 2 and 3 advance the nonlinear state and STM with RK4, accumulate Q_d, and apply the discrete covariance prediction.
     numx_status_t Predict(double dt, const NavigationModelInputs &inputs);
 
@@ -55,6 +73,15 @@ public:
                             const Eigen::VectorXd &predictedMeasurement,
                             const Eigen::MatrixXd &measurementJacobian,
                             const Eigen::MatrixXd &measurementCovariance);
+
+    // Step 4 evaluates the full 6-by-10 H and six predicted readings together at one nominal state.
+    static numx_status_t MeasurementJacobian(const Eigen::VectorXd &state,
+                                             const NavigationModelInputs &inputs,
+                                             NavigationMeasurementModel &result);
+
+    // Steps 4 and 5 select the fresh sensor rows and their covariance for a single correction at this timestamp.
+    numx_status_t UpdateNavigation(const NavigationMeasurements &measurements,
+                                   const NavigationModelInputs &inputs);
 
     // Steps 4 and 5 compare relative barometric altitude with predicted Up position to correct the navigation estimate.
     numx_status_t UpdateBarometer(double relativeAltitude, double variance);
