@@ -587,33 +587,28 @@ $$
 \end{bmatrix}}
 $$
 
-**Measurement vector $Y$ and measurement function $h$.** At time $t_k$,
-$Y_k$ contains the sensor readings, $h$ gives the ideal readings for a
-given state and inputs, and $\nu_k$ represents measurement noise.
+**Measurement vector $\mathbf h$.** The measurement function returns a
+$6\times1$ column vector of ideal sensor readings. Write $(x,y,z)=(p_x,p_y,p_z)$
+for ENU position relative to launch and
+$\tilde{\mathbf a}_{\mathrm{drag}}=R(q)^\top\mathbf a_{\mathrm{drag}}$
+for drag acceleration in the body frame.
 
 $$
-\boxed{Y_k=h(X(t_k),u(t_k),t_k)+\nu_k}
-$$
-
-Write $(x,y,z)=(p_x,p_y,p_z)$ for position in ENU. GPS measures $x$ and
-$y$, and the barometer measures $z$ relative to launch. In the last three
-rows, $\ddot x_{\mathrm{accel}},\ddot y_{\mathrm{accel}},\ddot z_{\mathrm{accel}}$
-denote the accelerometer's **body-frame specific force** readings.
-With $\tilde{\mathbf a}_{\mathrm{drag}}=R(q)^\top\mathbf a_{\mathrm{drag}}$,
-the six measurement channels at $t_k$ are
-
-$$
-\underbrace{
+\boxed{
+\mathbf h(X(t),u(t),t)=
 \begin{bmatrix}
-x_{\mathrm{GPS}} \\
-y_{\mathrm{GPS}} \\
-z_{\mathrm{baro}} \\
-\ddot x_{\mathrm{accel}} \\
-\ddot y_{\mathrm{accel}} \\
-\ddot z_{\mathrm{accel}}
-\end{bmatrix}}_{Y_k}
+\mathbf h_{\mathrm{GPS}}\\
+h_{\mathrm{baro}}\\
+\mathbf h_{\mathrm{accel}}
+\end{bmatrix}
 =
-\underbrace{
+\begin{bmatrix}
+x\\
+y\\
+z\\
+\frac{T}{m}\hat{\mathbf e}_z+R(q)^\top\mathbf a_{\mathrm{drag}}
+\end{bmatrix}
+=
 \begin{bmatrix}
 x \\
 y \\
@@ -621,17 +616,24 @@ z \\
 \tilde a_{\mathrm{drag},x} \\
 \tilde a_{\mathrm{drag},y} \\
 \tilde a_{\mathrm{drag},z}+T/m
-\end{bmatrix}}_{h(X_k,u_k,t_k)}
-+
-\underbrace{
+\end{bmatrix}}
+$$
+
+At time $t_k$, the EKF predicts $\hat{\mathbf Y}_k=\mathbf h(\hat X_k^-,u_k,t_k)$.
+The actual readings $\mathbf Y_k$ include measurement noise $\boldsymbol\nu_k$.
+The last three readings are **body-frame specific force**.
+
+$$
+\mathbf Y_k=
 \begin{bmatrix}
-\nu_{\mathrm{GPS},x} \\
-\nu_{\mathrm{GPS},y} \\
-\nu_{\mathrm{baro}} \\
-\nu_{\mathrm{accel},x} \\
-\nu_{\mathrm{accel},y} \\
-\nu_{\mathrm{accel},z}
-\end{bmatrix}}_{\nu_k}.
+x_{\mathrm{GPS}} \\
+y_{\mathrm{GPS}} \\
+z_{\mathrm{baro}} \\
+\ddot x_{\mathrm{accel}} \\
+\ddot y_{\mathrm{accel}} \\
+\ddot z_{\mathrm{accel}}
+\end{bmatrix}
+=\mathbf h(X(t_k),u_k,t_k)+\boldsymbol\nu_k.
 $$
 
 The unsubscripted double dots are the second derivatives of ENU position.
@@ -639,7 +641,7 @@ To predict the accelerometer reading, subtract gravity from that acceleration
 and rotate the result into the body frame.
 
 $$
-h_{\mathrm{accel}}(X,u)
+\mathbf h_{\mathrm{accel}}(X,u)
 = R(q)^\top\left(
 \begin{bmatrix}\ddot x\\\ddot y\\\ddot z\end{bmatrix}-\mathbf g
 \right)
@@ -669,10 +671,15 @@ $$
 \end{bmatrix}.
 $$
 
-**Values shared by both matrices.** At the current nominal state, let
-$\mathbf r=\mathbf v-\mathbf w$ be the air-relative velocity in ENU,
-$s=\|\mathbf r\|$ the airspeed, $a$ the speed of sound, $M=s/a$ the Mach
-number, and $\tau=T/m$ the thrust acceleration. The rotation $R$ maps body
+**Values shared by both matrices.** Write the air-relative velocity in ENU
+as $\mathbf r=\mathbf v_r=\mathbf v-\mathbf w$. Its magnitude is the airspeed.
+
+$$
+\|\mathbf v_r\|=\sqrt{(v_x-w_x)^2+(v_y-w_y)^2+(v_z-w_z)^2}.
+$$
+
+With speed of sound $a$, the Mach number is $M=\|\mathbf v_r\|/a$.
+The thrust acceleration is $\tau=T/m$. The rotation $R$ maps body
 vectors into ENU, so $R_{xy}$ gives the ENU $x$ component of the body $y$ axis.
 
 $$
@@ -693,22 +700,22 @@ D_M=c A_{\mathrm{ref}}\frac{\partial C_{D,\mathrm{body}}}{\partial M}
 +\frac{\partial(C_{D,\mathrm{ab}}A_{\mathrm{ab}})}{\partial M}.
 $$
 
-For $s>0$, compute these four scalars once per evaluation.
+For $\|\mathbf v_r\|>0$, compute these four scalars once per evaluation.
 
 $$
 \begin{aligned}
-\kappa &= \frac{\rho D s}{2m}, &
-\lambda &= \frac{1}{s}\frac{\partial\kappa}{\partial s}
-= \frac{\rho}{2m}\left(\frac{D}{s}+\frac{D_M}{a}\right),\\
+\kappa &= \frac{\rho D\|\mathbf v_r\|}{2m},\\
+\lambda &= \frac{1}{\|\mathbf v_r\|}\frac{\partial\kappa}{\partial\|\mathbf v_r\|}
+= \frac{\rho}{2m}\left(\frac{D}{\|\mathbf v_r\|}+\frac{D_M}{a}\right),\\
 \kappa_z &= \frac{\partial\kappa}{\partial p_z}
-= \frac{s}{2m}\left(\rho_z D-\rho D_M M\frac{a_z}{a}\right), &
+= \frac{\|\mathbf v_r\|}{2m}\left(\rho_z D-\rho D_M M\frac{a_z}{a}\right),\\
 \kappa_c &= \frac{\partial\kappa}{\partial c}
-= \frac{\rho s}{2m} C_{D,\mathrm{body}} A_{\mathrm{ref}}.
+= \frac{\rho\|\mathbf v_r\|}{2m} C_{D,\mathrm{body}} A_{\mathrm{ref}}.
 \end{aligned}
 $$
 
-At zero airspeed, skip the division by $s$ and set every drag contribution
-in both matrices to zero.
+When $\|\mathbf v_r\|=0$, skip the division in $\lambda$ and set every
+drag contribution in both matrices to zero.
 
 **Dynamics Jacobian $A$ ($10\times10$).** The rows follow the order of
 $\delta\dot x$. Rows 4–6 show how altitude, velocity, tilt and the drag
@@ -794,6 +801,11 @@ F_k=\Phi(t_{k+1},t_k)
 }
 $$
 
+**Why reset the STM?** We reset $\Phi$ to $I_{10}$ at the start of each
+prediction step because $F_k$ only needs to cover $t_k$ to $t_{k+1}$.
+The covariance $P_k^+$ already includes earlier predictions and corrections,
+so applying a cumulative STM to it would count earlier transitions twice.
+
 RK4 evaluates $A$ along the predicted trajectory. The resulting $F_k$
 maps $\delta x_k$ to $\delta x_{k+1}$ and propagates $P$ in Step 3.
 
@@ -862,43 +874,79 @@ Set $t_{\mathrm{prev}}=t_0$.
 
 #### Process noise $Q_k$
 
-As a rough starting point, we use the position and velocity variances
-from unmodeled acceleration and ignore their correlations.
-We’ll tune $Q$ later using flight data and let Step 2 compute the full
-$10\times10$ covariance $Q_k$ from $Q_{\mathrm{eff}}$.
+As a rough starting point, we ignore correlations and assume each axis's
+acceleration error, with standard deviation $\sigma_{a_i}$, stays constant
+over one timestep $\Delta t$.
 
 $$
-Q_{k,pv}^{\mathrm{diag}}=
+\mathbf d_k =
+\underbrace{
 \begin{bmatrix}
-(\sigma_{a_x}\Delta t^2/2)^2&0&0&0&0&0\\
-0&(\sigma_{a_y}\Delta t^2/2)^2&0&0&0&0\\
-0&0&(\sigma_{a_z}\Delta t^2/2)^2&0&0&0\\
-0&0&0&(\sigma_{a_x}\Delta t)^2&0&0\\
-0&0&0&0&(\sigma_{a_y}\Delta t)^2&0\\
-0&0&0&0&0&(\sigma_{a_z}\Delta t)^2
-\end{bmatrix}.
+\sigma_{p_x}^2\\
+\sigma_{p_y}^2\\
+\sigma_{p_z}^2\\
+\sigma_{v_x}^2\\
+\sigma_{v_y}^2\\
+\sigma_{v_z}^2\\
+\sigma_{\theta_x}^2\\
+\sigma_{\theta_y}^2\\
+\sigma_{\theta_z}^2\\
+\sigma_c^2
+\end{bmatrix}}_{10\times1}
+=
+\begin{bmatrix}
+(\sigma_{a_x}\Delta t^2/2)^2\\
+(\sigma_{a_y}\Delta t^2/2)^2\\
+(\sigma_{a_z}\Delta t^2/2)^2\\
+(\sigma_{a_x}\Delta t)^2\\
+(\sigma_{a_y}\Delta t)^2\\
+(\sigma_{a_z}\Delta t)^2\\
+\sigma_{\theta_x}^2\\
+\sigma_{\theta_y}^2\\
+\sigma_{\theta_z}^2\\
+\sigma_c^2
+\end{bmatrix},
+\qquad
+\boxed{Q_k^{\mathrm{diag}}=\operatorname{diag}(\mathbf d_k)\in\mathbb R^{10\times10}}.
 $$
 
-#### Measurement noise $R_k$ for GPS and barometer
+We’ll tune $Q$ later using flight data, including the attitude and drag
+variances, while Step 2 computes the full $Q_k$ from $Q_{\mathrm{eff}}$.
 
-We assume independent errors, so $R_k$ has GPS $x$ and $y$ variances and
-barometer $z$ variance on the diagonal, with zeros elsewhere.
-The example uses [1.5 m GPS CEP](https://content.u-blox.com/sites/default/files/MAX-M10_ProductSummary_UBX-20017987.pdf#page=2)
-with equal horizontal uncertainty and a BMP390 at sea level.
+#### Measurement noise $R_k$
+
+Each of the six entries in $\mathbf Y_k$ gets one row and one column in
+$R_k$, ordered GPS $x,y$, barometer $z$, then body accelerometer $x,y,z$.
+We assume independent measurement errors, so the off-diagonal entries are zero.
 
 $$
-R_k=
+\boxed{
+R_k^{\mathrm{full}}=
 \begin{bmatrix}
-\dfrac{\mathrm{CEP}^2}{2\ln 2}&0&0\\
-0&\dfrac{\mathrm{CEP}^2}{2\ln 2}&0\\
-0&0&\left(\dfrac{\sigma_P}{\rho(h_k)g}\right)^2
-\end{bmatrix}
-\approx
-\begin{bmatrix}
-1.623&0&0\\
-0&1.623&0\\
-0&0&0.005613
-\end{bmatrix}\,\mathrm{m^2}.
+\sigma_x^2&0&0&0&0&0\\
+0&\sigma_y^2&0&0&0&0\\
+0&0&\sigma_z^2&0&0&0\\
+0&0&0&\sigma_{\mathrm{accel},x}^2&0&0\\
+0&0&0&0&\sigma_{\mathrm{accel},y}^2&0\\
+0&0&0&0&0&\sigma_{\mathrm{accel},z}^2
+\end{bmatrix}_{6\times6}}
+$$
+
+**Example with [1.5 m GPS CEP](https://content.u-blox.com/sites/default/files/MAX-M10_ProductSummary_UBX-20017987.pdf#page=2) and a BMP390 at sea level**
+
+$$
+\sigma_x^2=\sigma_y^2=\frac{\mathrm{CEP}^2}{2\ln 2}\approx1.623\,\mathrm{m^2},
+\qquad
+\sigma_z^2\approx\left(\frac{\sigma_P}{\rho(h_k)g}\right)^2
+\approx0.005613\,\mathrm{m^2}.
+$$
+
+Until the accelerometer variances are specified, use the upper-left
+$3\times3$ block when GPS and barometer both report.
+
+$$
+R_k^{\mathrm{GPS+baro}}\approx
+\operatorname{diag}(1.623,1.623,0.005613)\,\mathrm{m^2}.
 $$
 
 | Barometer | Datasheet settings | RMS pressure noise | $R_{\mathrm{baro}}(0)$ in $\mathrm{m^2}$ |
