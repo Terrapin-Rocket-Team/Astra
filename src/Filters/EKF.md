@@ -186,24 +186,21 @@ explicit positive interval in seconds. It is
 implemented as a discrete interval predictor, separate from `State` and
 `DefaultState`; applications must call it directly.
 
-**Covariance propagation:** the implemented predictor integrates the interval
-STM and accumulated process covariance alongside the nominal state:
+**Covariance propagation.** RK4 advances the nominal state and the interval
+STM. Prediction adds the discrete process covariance $Q_k$ once per step.
 
 $$
 \begin{aligned}
 \dot\Phi &= A\Phi, & \Phi(t_k)&=I, \\
-\dot Q_d &= A Q_d+Q_d A^\top+Q_{c,\mathrm{effective}}, & Q_d(t_k)&=0, \\
-F_k &= \Phi(t_{k+1}), & P_{k+1}^-&=F_kP_k^+F_k^\top+Q_{d,k}.
+F_k &= \Phi(t_{k+1},t_k), & P_{k+1}^-&=F_kP_k^+F_k^\top+Q_k.
 \end{aligned}
 $$
 
-`Init(x0, P0, effectiveQc)` takes the 11-component nominal state, a 10-by-10
-error covariance, and continuous intensity already mapped into error coordinates
-($Q_{c,\mathrm{effective}}=LQ_cL^\top$). The six-matrix legacy `Init` overload
-uses the same convention. Prediction applies the discrete covariance equation
-once. `GetDynamicsJacobian()` returns the endpoint `A`.
-`GetStateTransitionMatrix()` returns the interval `F` and
-`GetDiscreteProcessCovariance()` returns the accumulated noise.
+`Init(x0, P0)` uses the fixed `Q` and `R` fields in
+[ExtendedKalmanFilter.h](ExtendedKalmanFilter.h).
+`GetDynamicsJacobian()` returns the endpoint `A`, `GetStateTransitionMatrix()`
+returns the interval `F` and `GetDiscreteProcessCovariance()` returns the
+current discrete `Q`.
 
 The continuous error Jacobian $A$ varies along the nominal trajectory.
 For sufficiently small intervals,
@@ -290,7 +287,8 @@ use the fixed first three rows without evaluating the drag model.
 `UpdateGPSHorizontal(localEN, covariance2x2)`, and
 `UpdateAccelerometer(specificForceBody, inputs, covariance3x3)` each call
 `UpdateNavigation` with one sensor selected. A successful update stores
-the selected rows in `H` and sets `measurementSize` and `R` accordingly.
+the selected rows in `H` and sets `measurementSize` accordingly. The full
+`R` stays available for the next update.
 Supply accelerometer model inputs at the current predicted/corrected state.
 Invalid inputs and unsuccessful calculations return a status without committing
 the candidate state and covariance. `GetState()` and `GetCovariance()` expose
@@ -380,8 +378,8 @@ tuning, replay, and hardware work remains a validation plan.
 # EKF Study Notes and Pseudocode
 
 The continuous equations describe how the rocket moves. For each discrete
-prediction step, `Predict` integrates those equations, the STM, and the
-process noise over the interval, then updates the error covariance once.
+prediction step, `Predict` integrates the nominal state and STM, then
+uses the discrete process covariance to update the error covariance once.
 
 ## 1. LTI vs. LTV Systems
 
@@ -429,20 +427,18 @@ $$
 
 ## 5. The Three Covariance Matrices: $P$, $Q$, and $R$
 
-**$P$** is the covariance of state-estimation errors, **$Q$** describes process disturbances and uncertainty in the dynamics, and **$R$** describes measurement noise from sensors. A covariance matrix has variances on its diagonal and covariances between different error components off the diagonal. For uncorrelated sensor measurement errors, $R$ is diagonal; correlated errors give nonzero off-diagonal values, which can be estimated from synchronized measurement-error data. In continuous-time dynamics, the process noise is described by a continuous-time covariance **intensity** $Q_c$, which must be accumulated over an interval to obtain discrete process covariance $Q_{d,k}$.
-
-$Q_c(t)$ is treated as a known input to covariance propagation. It may be constant or scheduled by flight phase and is chosen from modeling assumptions, test data, and tuning rather than calculated from a Jacobian. `Init` receives the intensity mapped into the filter's error coordinates.
+$P$ describes the current uncertainty in the estimated state. $Q_k$ describes
+the uncertainty introduced by the motion model during one prediction step.
+$R_k$ describes the measurement errors of the sensors reporting at that time.
+Each matrix holds variances on the diagonal and covariances off the diagonal.
 
 ## 6. How the STM Relates to $P$, $Q$, and $R$
 
-In the EKF, the STM is **primarily used for propagating $P$** and, when discretizing continuous process noise, for calculating $Q_{d,k}$. The state covariance propagates as $P^-_{k+1}=\Phi_kP_k^+\Phi_k^T+Q_{d,k}$, where $Q_{d,k}$ represents disturbances accumulated over that interval. The same STM also maps small state deviations, but **we do not propagate the sensor noise covariance $R$ using the STM**.
+The STM $F_k$ propagates the previous covariance. We add $Q_k$ once to
+account for new model uncertainty and use $R_k$ during measurement correction.
 
 $$
-\boxed{P^-_{k+1}=\Phi_kP_k^+\Phi_k^T+Q_{d,k}}
-$$
-
-$$
-Q_{d,k}=\int_{t_k}^{t_{k+1}}\Phi(t_{k+1},\tau)L(\tau)Q_c(\tau)L(\tau)^T\Phi(t_{k+1},\tau)^T\,d\tau
+\boxed{P^-_{k+1}=F_kP_k^+F_k^\top+Q_k}
 $$
 
 ## 7. The Four System and Noise Jacobians: $A$, $L$, $C$, $M$
@@ -566,7 +562,7 @@ of the step. The updated attitude determines the thrust direction
 $R(q)\hat{\mathbf e}_z$ in ENU.
 
 **Drag correction (entry 11 of $f$).** The nominal $c$ stays constant
-during prediction. Process noise lets its uncertainty grow.
+during prediction. The starting $Q$ adds zero variance to $c$.
 
 The function `Dynamics(X, inputs)` returns the instantaneous rates that RK4
 integrates. With $\hat{\mathbf e}_z=[0,0,1]^\top$ and $\mathbf g=[0,0,-9.81]^\top$,
@@ -868,8 +864,8 @@ by $F_k$, use $H_{k+1}$.
 
 ### Step 1 — Initialize the filter
 
-Call `Init(X0, P0, effectiveQc)` with the starting estimate, its covariance
-and the continuous process-noise intensity $Q_{\mathrm{eff}}=LQ_cL^\top$.
+Call `Init(X0, P0)` with the 11-component starting estimate and its
+$10\times10$ error covariance.
 Set $t_{\mathrm{prev}}=t_0$.
 
 #### Process noise $Q_k$
@@ -910,14 +906,20 @@ $$
 \boxed{Q_k^{\mathrm{diag}}=\operatorname{diag}(\mathbf d_k)\in\mathbb R^{10\times10}}.
 $$
 
-We’ll tune $Q$ later using flight data, including the attitude and drag
-variances, while Step 2 computes the full $Q_k$ from $Q_{\mathrm{eff}}$.
+For our 100 Hz starting point, we used $\Delta t=0.01\,\mathrm{s}$ and
+$\sigma_{a_i}=1\,\mathrm{m/s^2}$ to set the fixed diagonal below, leaving
+attitude and drag at zero until we tune $Q$ using flight data.
+
+$$
+Q=\operatorname{diag}(2.5\times10^{-9},2.5\times10^{-9},2.5\times10^{-9},
+10^{-4},10^{-4},10^{-4},0,0,0,0).
+$$
 
 #### Measurement noise $R_k$
 
 Each of the six entries in $\mathbf Y_k$ gets one row and one column in
 $R_k$, ordered GPS $x,y$, barometer $z$, then body accelerometer $x,y,z$.
-We assume independent measurement errors, so the off-diagonal entries are zero.
+The fixed `R` field assumes independent measurement errors, so the off-diagonal entries are zero.
 
 $$
 \boxed{
@@ -932,7 +934,7 @@ R_k^{\mathrm{full}}=
 \end{bmatrix}_{6\times6}}
 $$
 
-**Example with [1.5 m GPS CEP](https://content.u-blox.com/sites/default/files/MAX-M10_ProductSummary_UBX-20017987.pdf#page=2) and a BMP390 at sea level**
+**Example with [1.5 m GPS CEP](https://content.u-blox.com/sites/default/files/MAX-M10_ProductSummary_UBX-20017987.pdf#page=2), a BMP390 at sea level and an H3LIS331DLTR**
 
 $$
 \sigma_x^2=\sigma_y^2=\frac{\mathrm{CEP}^2}{2\ln 2}\approx1.623\,\mathrm{m^2},
@@ -941,13 +943,30 @@ $$
 \approx0.005613\,\mathrm{m^2}.
 $$
 
-Until the accelerometer variances are specified, use the upper-left
-$3\times3$ block when GPS and barometer both report.
+$$
+R_k^{\mathrm{full}}\approx
+\begin{bmatrix}
+1.623&0&0&0&0&0\\
+0&1.623&0&0&0&0\\
+0&0&0.005613&0&0&0\\
+0&0&0&10.82&0&0\\
+0&0&0&0&10.82&0\\
+0&0&0&0&0&10.82
+\end{bmatrix}.
+$$
 
-$$
-R_k^{\mathrm{GPS+baro}}\approx
-\operatorname{diag}(1.623,1.623,0.005613)\,\mathrm{m^2}.
-$$
+**Accelerometer noise (H3LIS331DLTR).** By the Nyquist sampling theorem, our
+[1000 Hz output data rate](../Sensors/HW/Accel/H3LIS331DL.cpp#L18) gives a
+Nyquist frequency of 500 Hz, so we use the [500 Hz system bandwidth](https://www.st.com/resource/en/datasheet/h3lis331dl.pdf#page=5)
+as a first estimate of the effective noise bandwidth $B$.
+By the Wiener–Khinchin theorem, zero-mean noise variance equals the area under
+its power spectral density. Assuming white noise with the [datasheet's typical
+noise density](https://www.st.com/resource/en/datasheet/h3lis331dl.pdf#page=4)
+of $15\,\mathrm{mg}/\sqrt{\mathrm{Hz}}$ at $\pm100\,g$, we estimate the
+[variance per axis](https://www.analog.com/en/resources/analog-dialogue/articles/mems-vibration-monitoring-acceleration-to-velocity.html)
+as $\sigma_{\mathrm{accel}}^2\approx N^2 B=(0.015\times9.80665)^2\times500\approx10.82\,\mathrm{m^2/s^4}$.
+
+**Barometer noise**
 
 | Barometer | Datasheet settings | RMS pressure noise | $R_{\mathrm{baro}}(0)$ in $\mathrm{m^2}$ |
 | --- | --- | ---: | ---: |
@@ -960,27 +979,27 @@ $$
 
 For each prediction interval, set $\Delta t=t_{\mathrm{next}}-t_{\mathrm{prev}}$.
 Call `Predict(dt, inputs)` once for that positive interval. Start with
-$\hat X(t_{\mathrm{prev}})=\hat X^+$, $\Phi(t_{\mathrm{prev}})=I_{10}$,
-and $Q_d(t_{\mathrm{prev}})=0$. At every RK4 stage, evaluate $f$ and $A$
+$\hat X(t_{\mathrm{prev}})=\hat X^+$ and $\Phi(t_{\mathrm{prev}})=I_{10}$.
+At every RK4 stage, evaluate $f$ and $A$
 at the same nominal state and integrate
 
 $$
 \begin{aligned}
 \dot{\hat X} &= f(\hat X,u,t), \\
-\dot\Phi &= A(t)\Phi, \\
-\dot Q_d &= A(t)Q_d + Q_d A(t)^\top + Q_{\mathrm{eff}}.
+\dot\Phi &= A(t)\Phi.
 \end{aligned}
 $$
 
-At the end of the interval, take $\hat X^-=\hat X(t_{\mathrm{next}})$,
-$F_k=\Phi(t_{\mathrm{next}})$, and $Q_{d,k}=Q_d(t_{\mathrm{next}})$.
+At the end of the interval, take $\hat X^-=\hat X(t_{\mathrm{next}})$
+and $F_k=\Phi(t_{\mathrm{next}},t_{\mathrm{prev}})$.
 
 ### Step 3 — Predict the error covariance
 
-`Predict` uses the interval STM and accumulated noise once to compute
+Add the fixed $Q$ from Step 1 once per prediction. Changing $\Delta t$
+changes the state and STM propagation while $Q$ stays fixed.
 
 $$
-P^- = F_k P^+ F_k^\top + Q_{d,k}.
+P^- = F_k P^+ F_k^\top + Q.
 $$
 
 Advance $t_{\mathrm{prev}}$ to $t_{\mathrm{next}}$. If no measurement is
@@ -1046,7 +1065,7 @@ for quaternion error injection and reset.
 
 ## Ground-Precomputed STMs vs. Onboard Prediction
 
-For our nonlinear rocket, ground precomputation would store interval STMs $\bar{\Phi}_k$ and matching process covariances $\bar{Q}_{d,k}$ along a simulated reference trajectory $\bar{x}(t)$. This reduces onboard computation but requires storage and alignment with the actual prediction interval and flight phase. Each stored STM describes local errors around that reference, rather than a universal transition for every possible flight.
+For our nonlinear rocket, ground precomputation would store interval STMs $\bar{\Phi}_k$ along a simulated reference trajectory $\bar{x}(t)$. This reduces onboard computation but requires storage and alignment with the actual prediction interval and flight phase. Each stored STM describes local errors around that reference, rather than a universal transition for every possible flight.
 
 Both approaches integrate the nonlinear state onboard when only the covariance
 transitions are precomputed.
@@ -1054,7 +1073,7 @@ transitions are precomputed.
 | EKF calculation | Ground-precomputed covariance transitions | Onboard STM prediction |
 | --- | --- | --- |
 | State prediction | Integrate $f$ from the latest corrected estimate. | Integrate the same $f$ from the latest corrected estimate. |
-| Covariance prediction | Use $\bar\Phi_k$ and $\bar Q_{d,k}$ from the planned flight. | Compute $F_k$ and $Q_{d,k}$ along the current predicted trajectory. |
+| Covariance prediction | Use the planned $\bar\Phi_k$ and add $Q_k$. | Compute $F_k$ along the predicted trajectory and add $Q_k$. |
 | Measurement correction | Use $P^-$ from the stored transitions to calculate the gain. | Use $P^-$ from the onboard transitions to calculate the gain. |
 
 Thus, storing an STM alone does not eliminate integration of our nonlinear state equations. To replace that state integration too, we would also need the reference states and a local prediction of deviations. With the reference input schedule and Euclidean state components, this gives:
@@ -1078,7 +1097,7 @@ $$
 
 For $\beta=0.001\,\mathrm{m}^{-1}$ and $c=1$, a reference speed of $100\,\mathrm{m/s}$ gives $A_{vv}=-0.2\,\mathrm{s}^{-1}$, whereas a current estimated speed of $200\,\mathrm{m/s}$ gives $A_{vv}=-0.4\,\mathrm{s}^{-1}$. The same force law therefore produces different local error dynamics at different states. An accelerometer correction to $c$, changes in Mach or altitude, and different brake commands can also move our flight away from the precomputed linearization.
 
-**How the estimates can diverge:** an inaccurate transition or noise accumulation can make $P^{-}$ too small or too large. Since $P^{-}$ enters the innovation covariance and Kalman gain, underestimated uncertainty can weaken useful measurement corrections, while overestimated uncertainty can overweight noisy readings. Those different corrections change the next starting state, so estimates can separate even when both methods still integrate the nonlinear mean onboard. Replacing the mean prediction with the fixed-reference approximation adds another source of prediction error. Repeated errors can produce growing state error or a covariance that understates the actual error; divergence is possible, not inevitable. The sensor covariance $R$ is still selected for each update and is not propagated by the STM.
+**How the estimates can diverge:** an inaccurate transition or poor choice of $Q_k$ can make $P^{-}$ too small or too large. Since $P^{-}$ enters the innovation covariance and Kalman gain, underestimated uncertainty can weaken useful measurement corrections, while overestimated uncertainty can overweight noisy readings. Those different corrections change the next starting state, so estimates can separate even when both methods still integrate the nonlinear mean onboard. Replacing the mean prediction with the fixed-reference approximation adds another source of prediction error. Repeated errors can produce growing state error or a covariance that understates the actual error; divergence is possible, not inevitable. The sensor covariance $R$ is still selected for each update and is not propagated by the STM.
 
 Onboard prediction updates the STM as the estimated flight path changes.
 This requires repeated model and Jacobian evaluations. For a known LTV
@@ -1123,5 +1142,5 @@ both use the same Kalman correction.
 equations already integrated over one step. The distinction concerns how both
 the state and covariance prediction are expressed, rather than an inherent
 accuracy difference. For our nonlinear rocket, a discrete next-state function
-can itself perform RK4 integration; matching state transitions and accumulated
-process noise can make its sampled predictions equivalent to the hybrid form.
+can itself perform RK4 integration. The two forms can give the same sampled
+predictions when their state transitions and per-step covariances agree.

@@ -10,7 +10,7 @@ replacement for the source.
 
 - Created: **2026-10-06** (America/New_York).
 - Created by: Divyansh Srivastava
-- Last updated: **2026-12-22**.
+- Last updated: **2026-12-26**.
 - Last updated by: OpenAI Codex (AI agent).
 - Initial review: library version **0.2.1**, repository commit **9664ffe**.
 
@@ -36,6 +36,7 @@ affected sections and record that update in the same change.
 | 2026-12-05 | OpenAI Codex (AI agent) | Implemented and documented navigation EKF initialization, RK4 interval state/STM/process-noise prediction, sensor and general measurement corrections, Joseph covariance correction with quaternion error reset, and explicit measurement-noise discretization. |
 | 2026-12-22 | OpenAI Codex (AI agent) | Exposed the nominal state derivative through ExtendedKalmanFilter::Dynamics and shared the force and state-rate equations with RK4. |
 | 2026-12-22 | OpenAI Codex (AI agent) | Documented the combined six-channel measurement prediction and Jacobian, fresh sensor selection, and covariance selection in UpdateNavigation. |
+| 2026-12-26 | OpenAI Codex (AI agent) | Documented fixed 100 Hz EKF process covariance, the six-channel measurement covariance in the header, and initialization and sensor update defaults. |
 
 ## What Astra is and how it reaches the flight computer
 
@@ -252,22 +253,23 @@ in mind.
 `ExtendedKalmanFilter` is an experimental navigation EKF, not connected to
 `State`. Its initialization, interval prediction, measurement correction,
 analytic Jacobian evaluators, numeric setters, and measurement mappings are
-implemented. `Init(x0, P0, effectiveQc)` takes an 11-component nominal state,
-a 10-by-10 error covariance, and a 10-by-10 continuous process-noise intensity
-already mapped into right-local error coordinates (`L Qc L^T`). The legacy
-six-matrix initialization is also implemented with that same noise convention.
+implemented. `Init(x0, P0)` takes an 11-component nominal state and a
+10-by-10 error covariance and keeps the protected `Q` and `R` fields.
+Their initial diagonals are in `ExtendedKalmanFilter.h`. The 100 Hz starting
+`Q` assumes 1 m/s² acceleration error on each axis and zero attitude and drag
+process noise pending tuning. Both `Init(x0, P0, Q)` and the six-matrix
+overload now take a fixed 10-by-10 discrete covariance per prediction.
 Call `Predict(dt, inputs)` with a positive interval in seconds.
 The static `ExtendedKalmanFilter::Dynamics(state, inputs)` evaluates the same
 11 nominal rates `[v_ENU, a_ENU, qDot_wxyz, 0]` as RK4 without initializing or
 advancing a filter. It requires a unit quaternion and current force inputs,
 skips Jacobian calculations, and returns an empty vector on invalid input.
 
-Prediction advances the nonlinear nominal state, interval STM `F`, and
-accumulated process covariance `Qd` together with RK4, starting each interval
-with identity STM and zero accumulated noise. It then applies
-`P = F P F^T + Qd` once, rather than also integrating `P`. The continuous
+Prediction advances the nonlinear nominal state and interval STM `F`
+together with RK4, starting each interval with identity STM. It then applies
+`P = F P F^T + Q` once. The stored `Q` stays fixed when `dt` changes. The continuous
 Jacobian `A` is saved at the endpoint. Const-reference getters expose state,
-covariance, interval transition, and accumulated process covariance through
+covariance, interval transition, and discrete process covariance through
 `GetState`, `GetCovariance`, `GetStateTransitionMatrix`, and
 `GetDiscreteProcessCovariance`.
 
@@ -292,9 +294,11 @@ Position-only updates skip the force model. Skip the call if no sensor is fresh.
 `UpdateBarometer(relativeAltitude, variance)`,
 `UpdateGPSHorizontal(localEN, covariance2x2)`, and
 `UpdateAccelerometer(specificForceBody, inputs, covariance3x3)` call the
-same update for one sensor. A successful correction switches `measurementSize`,
-`H`, and `R` to the selected rows. Supply per-sample sensor covariance
-directly. `DiscretizeMeasurementNoise(V, averagingInterval, Rd)` only converts
+same update for one sensor. A successful correction switches `measurementSize`
+and `H` to the selected rows. The stored 6-by-6 `R` stays intact. Omitted
+wrapper covariance or an all-zero selected block uses the corresponding
+submatrix of `R`. A nonzero selected block overrides it for that update.
+`DiscretizeMeasurementNoise(V, averagingInterval, Rd)` only converts
 continuous white-noise intensity to covariance of an average, `V / interval`;
 the averaging window is not automatically the prediction timestep.
 
@@ -357,8 +361,7 @@ measurement Jacobian with 11 nominal columns and maps its quaternion columns
 into 10 error-coordinate columns. It performs no differentiation. This is a
 measurement mapping, not a continuous dynamics-Jacobian conversion. Gyro remains
 a prediction input; any future direct magnetometer update needs its own nonlinear
-measurement model. The caller supplies already mapped continuous error-noise
-intensity; no automatic noise-model selection or mapping is supplied. Bias
+measurement model. Bias
 estimation, pad constraints, mission gating, and `State` integration remain
 outside this filter.
 

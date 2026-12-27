@@ -299,17 +299,14 @@ static bool navigationInputsAtState(
 struct NavigationPredictionDerivative {
     Eigen::VectorXd state;
     Eigen::Matrix<double, 10, 10> transition;
-    Eigen::Matrix<double, 10, 10> processCovariance;
 };
 
-// Steps 2 and 3 evaluate nonlinear state, STM, and process-noise rates so RK4 advances the mean and uncertainty over the same interval.
+// Step 2 evaluates the state and STM rates at the same nominal state for each RK4 stage.
 static bool navigationPredictionDerivative(
     const Eigen::VectorXd &referenceState,
     const ExtendedKalmanFilter::NavigationModelInputs &referenceInputs,
     const Eigen::VectorXd &state,
     const Eigen::Matrix<double, 10, 10> &transition,
-    const Eigen::Matrix<double, 10, 10> &processCovariance,
-    const Eigen::MatrixXd &continuousErrorNoise,
     NavigationPredictionDerivative &derivative)
 {
     Eigen::VectorXd normalizedState = state;
@@ -323,10 +320,8 @@ static bool navigationPredictionDerivative(
     const Eigen::Matrix<double, 10, 10> dynamics = navigationDynamicsJacobian(model, inputs);
     derivative.state = navigationDynamics(normalizedState, inputs.bodyRates, model);
     derivative.transition = dynamics * transition;
-    derivative.processCovariance = dynamics * processCovariance
-        + processCovariance * dynamics.transpose() + continuousErrorNoise;
     return dynamics.allFinite() && derivative.state.allFinite()
-        && derivative.transition.allFinite() && derivative.processCovariance.allFinite();
+        && derivative.transition.allFinite();
 }
 
 // Stores the dimensions used by the state and its A/H Jacobians.
@@ -335,13 +330,19 @@ ExtendedKalmanFilter::ExtendedKalmanFilter(int measurementSize, int controlSize,
 {
 }
 
-// Step 1 initializes the nominal state and Gaussian error covariance while keeping continuous noise separate from interval Q_d.
+// Step 1 uses the fixed per-step Q and per-reading R stored in the header.
+numx_status_t ExtendedKalmanFilter::Init(const Eigen::VectorXd &x_in, const Eigen::MatrixXd &P_in)
+{
+    return Init(x_in, P_in, Q);
+}
+
+// Step 1 initializes the nominal state, error covariance and caller-supplied discrete Q for each prediction.
 numx_status_t ExtendedKalmanFilter::Init(
     const Eigen::VectorXd &x_in, const Eigen::MatrixXd &P_in,
-    const Eigen::MatrixXd &continuousErrorNoise)
+    const Eigen::MatrixXd &Q_in)
 {
     if (stateSize != 11 || measurementSize < 0 || controlSize < 0 ||
-        !isValidCovariance(P_in, 10) || !isValidCovariance(continuousErrorNoise, 10)) {
+        !isValidCovariance(P_in, 10) || !isValidCovariance(Q_in, 10)) {
         return NUMX_ERR_INVALID_ARG;
     }
     Eigen::VectorXd initialState = x_in;
@@ -349,17 +350,14 @@ numx_status_t ExtendedKalmanFilter::Init(
         return NUMX_ERR_INVALID_ARG;
     }
     const Eigen::MatrixXd initialCovariance = 0.5 * P_in + 0.5 * P_in.transpose();
-    const Eigen::MatrixXd initialNoise = 0.5 * continuousErrorNoise
-        + 0.5 * continuousErrorNoise.transpose();
+    const Eigen::MatrixXd initialNoise = 0.5 * Q_in + 0.5 * Q_in.transpose();
     X = initialState;
     P = initialCovariance;
     Q = initialNoise;
     A.resize(0, 0);
     H.resize(0, 0);
-    R.resize(0, 0);
     K.resize(0, 0);
     F = Eigen::MatrixXd::Identity(10, 10);
-    Qd = Eigen::MatrixXd::Zero(10, 10);
     initialized = true;
     return NUMX_OK;
 }
@@ -389,7 +387,7 @@ numx_status_t ExtendedKalmanFilter::Init(
     return NUMX_OK;
 }
 
-// Steps 2 and 3 construct the nonlinear discrete prediction and its STM before applying P_minus = F P_plus F_transpose + Q_d.
+// Steps 2 and 3 propagate the state and STM before applying P_minus = F P_plus F_transpose + Q_k once.
 numx_status_t ExtendedKalmanFilter::Predict(double dt, const NavigationModelInputs &inputs)
 {
     if (!initialized || stateSize != 11 || !std::isfinite(dt) || dt <= 0 ||
@@ -397,17 +395,14 @@ numx_status_t ExtendedKalmanFilter::Predict(double dt, const NavigationModelInpu
         return NUMX_ERR_INVALID_ARG;
     }
     const Eigen::Matrix<double, 10, 10> identity = Eigen::Matrix<double, 10, 10>::Identity();
-    const Eigen::Matrix<double, 10, 10> zero = Eigen::Matrix<double, 10, 10>::Zero();
     NavigationPredictionDerivative k1, k2, k3, k4;
-    if (!navigationPredictionDerivative(X, inputs, X, identity, zero, Q, k1) ||
+    if (!navigationPredictionDerivative(X, inputs, X, identity, k1) ||
         !navigationPredictionDerivative(X, inputs, X + (0.5 * dt) * k1.state,
-            identity + (0.5 * dt) * k1.transition,
-            (0.5 * dt) * k1.processCovariance, Q, k2) ||
+            identity + (0.5 * dt) * k1.transition, k2) ||
         !navigationPredictionDerivative(X, inputs, X + (0.5 * dt) * k2.state,
-            identity + (0.5 * dt) * k2.transition,
-            (0.5 * dt) * k2.processCovariance, Q, k3) ||
+            identity + (0.5 * dt) * k2.transition, k3) ||
         !navigationPredictionDerivative(X, inputs, X + dt * k3.state,
-            identity + dt * k3.transition, dt * k3.processCovariance, Q, k4)) {
+            identity + dt * k3.transition, k4)) {
         return NUMX_ERR_INVALID_ARG;
     }
 
@@ -415,16 +410,10 @@ numx_status_t ExtendedKalmanFilter::Predict(double dt, const NavigationModelInpu
         * (k1.state + 2 * k2.state + 2 * k3.state + k4.state);
     Eigen::MatrixXd transition = identity + (dt / 6.0)
         * (k1.transition + 2 * k2.transition + 2 * k3.transition + k4.transition);
-    Eigen::MatrixXd processCovariance = (dt / 6.0)
-        * (k1.processCovariance + 2 * k2.processCovariance
-            + 2 * k3.processCovariance + k4.processCovariance);
-    processCovariance = (0.5 * processCovariance + 0.5 * processCovariance.transpose()).eval();
-    if (!normalizeNavigationState(predictedState) || !transition.allFinite() ||
-        !isValidCovariance(processCovariance, 10)) {
+    if (!normalizeNavigationState(predictedState) || !transition.allFinite()) {
         return NUMX_ERR_INVALID_ARG;
     }
-    Eigen::MatrixXd predictedCovariance = transition * P * transition.transpose()
-        + processCovariance;
+    Eigen::MatrixXd predictedCovariance = transition * P * transition.transpose() + Q;
     predictedCovariance = (0.5 * predictedCovariance
         + 0.5 * predictedCovariance.transpose()).eval();
     NavigationModelInputs endpointInputs;
@@ -441,7 +430,6 @@ numx_status_t ExtendedKalmanFilter::Predict(double dt, const NavigationModelInpu
     X.swap(predictedState);
     P.swap(predictedCovariance);
     F.swap(transition);
-    Qd.swap(processCovariance);
     A.swap(endpointDynamics);
     return NUMX_OK;
 }
@@ -709,7 +697,6 @@ numx_status_t ExtendedKalmanFilter::UpdateEKF(
     X.swap(nextState);
     P.swap(nextP);
     H.swap(nextH);
-    R.swap(nextR);
     K.swap(nextK);
     measurementSize = static_cast<int>(count);
     return NUMX_OK;
@@ -779,6 +766,17 @@ numx_status_t ExtendedKalmanFilter::UpdateNavigation(
         jacobian.row(i) = model.jacobian.row(row);
         for (int j = 0; j < count; ++j) {
             covariance(i, j) = measurements.covariance(row, rows[j]);
+        }
+    }
+    // Keep the stored R intact when only a subset of sensors reports.
+    if ((covariance.array() == 0.0).all()) {
+        if (R.rows() != 6 || R.cols() != 6) {
+            return NUMX_ERR_INVALID_ARG;
+        }
+        for (int i = 0; i < count; ++i) {
+            for (int j = 0; j < count; ++j) {
+                covariance(i, j) = R(rows[i], rows[j]);
+            }
         }
     }
     return UpdateEKF(z, prediction, jacobian, covariance);

@@ -66,17 +66,22 @@ from `State` and `DefaultState`; applications call it directly.
 
 ### Initialize, Predict, and Correct
 
-Construct the filter with nominal `stateSize = 11`. Initialize it with
-`Init(x0, P0, effectiveQc)`: `x0` contains the nominal state and a finite,
-nonzero body-to-ENU quaternion, which initialization normalizes. `P0` and
-`effectiveQc` are 10-by-10 matrices in error coordinates. `effectiveQc` is the
-continuous process-noise intensity already
-mapped into those coordinates, `L * Qc * L.transpose()`. The legacy
-six-matrix `Init(x0, P0, A, H, R, effectiveQc)` is also implemented and uses
-the same continuous-noise convention. Three-matrix initialization clears saved
-`A`, `H`, `R`, and `K`, resets `F` to identity, and resets `Qd` to zero. The
-six-matrix overload also saves its supplied `A`, `H`, and `R`, setting active
-`measurementSize` from the rows of `H`.
+Construct the filter with nominal `stateSize = 11`. Call `Init(x0, P0)` with
+a finite nominal state and 10-by-10 error covariance. Initialization normalizes
+the nonzero body-to-ENU quaternion, clears `A`, `H` and `K`, sets `F` to
+identity and keeps the current `Q` and `R` fields.
+
+Edit the starting diagonals directly in `ExtendedKalmanFilter.h`. The
+10-by-10 `Q` assumes 100 Hz and 1 m/s² acceleration error per ENU axis.
+Each position variance is 2.5e-9 m² and each velocity variance is 1e-4 m²/s².
+Attitude and drag process variances start at zero pending tuning. A different
+`dt` changes the state and STM prediction while `Q` stays fixed.
+
+**Migration for explicit noise matrices.** Both `Init(x0, P0, Q)` and
+`Init(x0, P0, A, H, R, Q)` now take a fixed discrete 10-by-10 covariance
+per prediction. Convert any previous continuous noise intensity to the
+intended per-step covariance before passing it in. The six-matrix overload also saves
+`A`, `H` and `R` and sets `measurementSize` from the rows of `H`.
 
 To evaluate the continuous equations of motion at a single state, call
 
@@ -91,18 +96,15 @@ This static call needs no filter initialization or timestep and returns an
 empty vector if the state, required inputs, or resulting rates are invalid.
 
 `Predict(dt, inputs)` requires a positive interval in seconds and current
-`NavigationModelInputs`. It uses RK4 to advance the nonlinear nominal state,
-interval STM, and accumulated process covariance together:
+`NavigationModelInputs`. RK4 advances the nonlinear nominal state and the
+interval STM together.
 
 $$
-\dot\Phi=A\Phi,\qquad
-\dot Q_d=AQ_d+Q_dA^\top+Q_{c,\mathrm{effective}},
-\qquad \Phi(0)=I,\quad Q_d(0)=0.
+\dot\Phi=A\Phi,\qquad \Phi(0)=I_{10}.
 $$
 
-It then applies the discrete covariance prediction exactly once:
-`P = F * P * F.transpose() + Qd`, where `F` is the interval STM. It does not
-also integrate `P`. The getters `GetState()`, `GetCovariance()`,
+The filter applies `P = F * P * F.transpose() + Q` once per prediction.
+The getters `GetState()`, `GetCovariance()`,
 `GetStateTransitionMatrix()`, and `GetDiscreteProcessCovariance()` expose the
 saved results by const reference. The saved `A` is the continuous Jacobian at
 the prediction endpoint, not the interval transition `F`.
@@ -117,22 +119,31 @@ this local model does not query the original tables inside RK4.
 using EKF = astra::ExtendedKalmanFilter;
 EKF filter(3, 0, 11);
 
-// The application supplies x0, P0, effectiveQc, and current model/sensor data.
-if (filter.Init(x0, P0, effectiveQc) != NUMX_OK) return;
+// Use the header's starting Q and R with the application's initial estimate.
+if (filter.Init(x0, P0) != NUMX_OK) return;
 // In the application loop, once initialized:
 if (filter.Predict(dt, predictionInputs) != NUMX_OK) return;
-if (filter.UpdateBarometer(relativeAltitude, altitudeVariance) != NUMX_OK) return;
+if (filter.UpdateBarometer(relativeAltitude) != NUMX_OK) return;
 
 const Eigen::VectorXd& nominalState = filter.GetState();
 const Eigen::MatrixXd& covariance = filter.GetCovariance();
 ```
+
+The stored `R` starts with diagonal `[1.623, 1.623, 0.005613, 10.82, 10.82, 10.82]`.
+Omit the sensor wrapper's covariance or leave the selected block of
+`NavigationMeasurements::covariance` entirely zero to use the stored 6-by-6
+`R`. A nonzero block overrides the entire selection for one update. Use
+`UpdateEKF` directly for an explicitly zero measurement covariance.
+These are provisional GPS and sea-level barometer variances in m², followed
+by body accelerometer variances in m²/s⁴. Override them for actual sensor
+settings and conditions.
 
 The sensor wrappers `UpdateBarometer(relativeAltitude, variance)`,
 `UpdateGPSHorizontal(localEN, covariance2x2)`, and
 `UpdateAccelerometer(specificForceBody, inputs, covariance3x3)` evaluate their
 predicted measurements and Jacobians from the current state. Refresh the
 accelerometer's model inputs at that state. A successful correction changes
-the active `measurementSize`, `H`, and `R` to that sensor's dimensions, so one
+the active `measurementSize` and `H` while preserving the full `R`, so one
 filter can process all three sensors. Barometric input is relative Up altitude
 in metres; GPS input is local East/North position in metres, not latitude and
 longitude. Accelerometer input is body-frame specific force in m/s².
