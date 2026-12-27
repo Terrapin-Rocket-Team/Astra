@@ -69,19 +69,15 @@ from `State` and `DefaultState`; applications call it directly.
 Construct the filter with nominal `stateSize = 11`. Call `Init(x0, P0)` with
 a finite nominal state and 10-by-10 error covariance. Initialization normalizes
 the nonzero body-to-ENU quaternion, clears `A`, `H` and `K`, sets `F` to
-identity and keeps the current `Q` and `R` fields.
+identity and keeps the current `Q` and `R` fields. A successful call logs
+`EKF initialized`. Initialization, prediction and correction return `void`.
+Failed calls leave the previous estimate unchanged and emit no log message.
 
 Edit the starting diagonals directly in `ExtendedKalmanFilter.h`. The
 10-by-10 `Q` assumes 100 Hz and 1 m/s² acceleration error per ENU axis.
 Each position variance is 2.5e-9 m² and each velocity variance is 1e-4 m²/s².
 Attitude and drag process variances start at zero pending tuning. A different
 `dt` changes the state and STM prediction while `Q` stays fixed.
-
-**Migration for explicit noise matrices.** Both `Init(x0, P0, Q)` and
-`Init(x0, P0, A, H, R, Q)` now take a fixed discrete 10-by-10 covariance
-per prediction. Convert any previous continuous noise intensity to the
-intended per-step covariance before passing it in. The six-matrix overload also saves
-`A`, `H` and `R` and sets `measurementSize` from the rows of `H`.
 
 To evaluate the continuous equations of motion at a single state, call
 
@@ -96,8 +92,8 @@ This static call needs no filter initialization or timestep and returns an
 empty vector if the state, required inputs, or resulting rates are invalid.
 
 `Predict(dt, inputs)` requires a positive interval in seconds and current
-`NavigationModelInputs`. RK4 advances the nonlinear nominal state and the
-interval STM together.
+`NavigationModelInputs`. One `numx_ode_rk4` step advances the nonlinear
+nominal state and the interval STM together.
 
 $$
 \dot\Phi=A\Phi,\qquad \Phi(0)=I_{10}.
@@ -115,24 +111,37 @@ starting state using the supplied altitude gradients and Mach slopes. Refresh
 the full input values from your tables before each small prediction interval;
 this local model does not query the original tables inside RK4.
 
+**Solver configuration for downstream builds.** Include
+`-DNUMX_USE_DOUBLE` and `-DNUMX_MAX_ODE_DIM=130` in the application's
+PlatformIO `build_flags` so both Astra and numx use the same settings.
+For Teensy, also set `lib_compat_mode = soft`. This repository already sets
+these options. The solver uses 11 state values, 100 STM entries and 19
+constant inputs. Its five RK4 work arrays use 5,200 bytes of stack in
+addition to the EKF and application stack requirements.
+
 ```cpp
 using EKF = astra::ExtendedKalmanFilter;
 EKF filter(3, 0, 11);
 
 // Use the header's starting Q and R with the application's initial estimate.
-if (filter.Init(x0, P0) != NUMX_OK) return;
+filter.Init(x0, P0);
 // In the application loop, once initialized:
-if (filter.Predict(dt, predictionInputs) != NUMX_OK) return;
-if (filter.UpdateBarometer(relativeAltitude) != NUMX_OK) return;
+filter.Predict(dt, predictionInputs);
+if (hasGPS) filter.UpdateGPSHorizontal(localEN);
+if (hasBarometer) filter.UpdateBarometer(relativeAltitude);
+if (hasAccelerometer) {
+    // The application refreshes the physics inputs at the latest corrected state.
+    const auto inputs = lookupInputs(filter.GetState());
+    filter.UpdateAccelerometer(specificForceBody, inputs);
+}
 
 const Eigen::VectorXd& nominalState = filter.GetState();
 const Eigen::MatrixXd& covariance = filter.GetCovariance();
 ```
 
 The stored `R` starts with diagonal `[1.623, 1.623, 0.005613, 10.82, 10.82, 10.82]`.
-Omit the sensor wrapper's covariance or leave the selected block of
-`NavigationMeasurements::covariance` entirely zero to use the stored 6-by-6
-`R`. A nonzero block overrides the entire selection for one update. Use
+Each sensor uses its block of `R` when the covariance argument is omitted or
+entirely zero. A nonzero covariance overrides that block for one call. Use
 `UpdateEKF` directly for an explicitly zero measurement covariance.
 These are provisional GPS and sea-level barometer variances in m², followed
 by body accelerometer variances in m²/s⁴. Override them for actual sensor
@@ -148,44 +157,29 @@ filter can process all three sensors. Barometric input is relative Up altitude
 in metres; GPS input is local East/North position in metres, not latitude and
 longitude. Accelerometer input is body-frame specific force in m/s².
 
-### Combine readings at one timestamp
+### Handle readings at one timestamp
 
-`MeasurementJacobian` evaluates the six predicted readings and their 6-by-10
-Jacobian together. It writes to the supplied model without changing the
-filter. Rows 0–1 are GPS East/North, row 2 is barometric Up, and rows 3–5
-are body-frame specific force X/Y/Z.
+The application checks freshness and health before each call. In the example,
+`lookupInputs` stands for the application's table lookup and sensor input code.
+For independent sensors, call each relevant method once without predicting
+again between calls. Each correction starts from the latest estimate.
+`GetMeasurementJacobian()` returns the rows used by the last successful update.
 
-```cpp
-using EKF = astra::ExtendedKalmanFilter;
-EKF::NavigationMeasurementModel model;
-if (EKF::MeasurementJacobian(filter.GetState(), inputs, model) != NUMX_OK) return;
-const auto& H = model.jacobian;
-const auto& predicted = model.prediction;
-```
-
-For correction, `UpdateNavigation` evaluates the model internally. Create a
-fresh set of readings for each timestamp. This example combines GPS and
-accelerometer readings with independent noise while the barometer is idle.
+For correlated measurements, use one joint correction with their cross-covariances.
+The following example assumes all six channels are fresh. Both the readings
+and the covariance use GPS East/North, barometer Up, then body specific force
+X/Y/Z order. Use this in place of the individual calls for those samples.
 
 ```cpp
-EKF::NavigationMeasurements readings;
-readings.hasGPS = true;
-readings.values.head<2>() = localEN;
-readings.covariance.topLeftCorner<2, 2>() = gpsCovariance;
-readings.hasAccelerometer = true;
-readings.values.tail<3>() = specificForceBody;
-readings.covariance.bottomRightCorner<3, 3>() = accelerometerCovariance;
-if (filter.UpdateNavigation(readings, inputs) != NUMX_OK) return;
+Eigen::Matrix<double, 6, 10> H;
+Eigen::Matrix<double, 6, 1> prediction;
+// Leave a rejected evaluation distinguishable from a valid prediction.
+prediction.setConstant(std::numeric_limits<double>::quiet_NaN());
+EKF::MeasurementJacobian(filter.GetState(), inputs, H, prediction);
+if (prediction.allFinite()) {
+    filter.UpdateEKF(readings, prediction, H, jointCovariance);
+}
 ```
-
-For a fresh barometer reading, set `hasBarometer`, `values(2)` and
-`covariance(2, 2)`. The filter selects the flagged rows in order and the
-corresponding rows and columns of the covariance, including any supplied
-cross-covariances. With all flags set, `GetMeasurementJacobian()` returns
-the full six rows after correction. With the flags above it returns five.
-Position-only updates skip the force calculation. Skip the update when no
-sensor has a new reading. An empty selection returns `NUMX_ERR_INVALID_ARG`.
-Use each sample once, either through this call or through its sensor wrapper.
 
 For another sensor, use
 `UpdateEKF(z, predictedMeasurement, H_error, Rd)`. Supply `h(x)` evaluated at
@@ -197,8 +191,7 @@ with 11 columns and converts its Jacobian into error coordinates.
 Correction solves the innovation system with LDLT, applies Joseph-form
 covariance correction, and injects the attitude correction by right quaternion
 multiplication. It normalizes the quaternion and transforms the full covariance
-using the right SO(3) reset Jacobian. Invalid inputs or an unsuccessful update
-return a numx status code and leave the previous state and covariance intact.
+using the right SO(3) reset Jacobian.
 
 Pass existing per-sample sensor covariances directly. If a sensor reading instead
 averages continuous white noise of intensity `V` over a known window, call
@@ -263,8 +256,7 @@ The state-dependent evaluators require a finite 11-component nominal state with
 a unit quaternion and finite model inputs. `mass` and `soundSpeed` must be
 positive; density, reference area, body drag coefficient, and airbrake drag area
 must be nonnegative. Altitude gradients and Mach slopes may have either sign.
-Check for `NUMX_OK` before consuming
-a new result; failures leave the last saved matrix unchanged.
+Invalid inputs leave the last saved matrix unchanged.
 
 ### Stored Numeric Jacobians
 
@@ -282,8 +274,7 @@ retain a `NavigationModelInputs` object between calls.
 error dimensions must agree: `H.cols() == A.rows()`. Both setters require a
 positive constructor `stateSize`, reject nonfinite entries or invalid shapes,
 and leave the last saved matrix unchanged on failure. Once initialized, both
-Jacobians must also match the 10-dimensional covariance. Check for `NUMX_OK`
-before using a newly supplied result.
+Jacobians must also match the 10-dimensional covariance.
 
 The constructor's `stateSize` describes the **nominal state**. Covariance and
 Jacobian dimensions follow the **error state**, which can have fewer components:
@@ -331,10 +322,13 @@ directly before saving their results:
 // nominalState has 11 components.
 Eigen::MatrixXd nextA(10, 10);
 Eigen::MatrixXd nextH(1, 10);
-if (dynamicsJacobian(nominalState, nextA, dynamicsInputs) != NUMX_OK) return;
-if (filter.SetDynamicsJacobian(nextA) != NUMX_OK) return;
-if (sensorJacobian(nominalState, nextH, sensorInputs) != NUMX_OK) return;
-if (filter.SetMeasurementJacobian(nextH) != NUMX_OK) return;
+nextA.setConstant(std::numeric_limits<double>::quiet_NaN());
+nextH.setConstant(std::numeric_limits<double>::quiet_NaN());
+dynamicsJacobian(nominalState, nextA, dynamicsInputs);
+sensorJacobian(nominalState, nextH, sensorInputs);
+if (!nextA.allFinite() || !nextH.allFinite()) return;
+filter.SetDynamicsJacobian(nextA);
+filter.SetMeasurementJacobian(nextH);
 
 const Eigen::MatrixXd& A = filter.GetDynamicsJacobian();
 const Eigen::MatrixXd& H = filter.GetMeasurementJacobian();
@@ -343,8 +337,8 @@ const Eigen::MatrixXd& H = filter.GetMeasurementJacobian();
 This example assumes a filter configured for one measurement. Generated
 functions validate input and output sizes, finite input and parameter values,
 and finite results. They fill every entry, including zeros, without resizing
-the output matrix. Only pass a successful result to a setter. Keep your working
-matrices between updates if you want to reuse their allocations.
+the output matrix. A failed evaluation leaves its output unchanged. The
+example uses `quiet_NaN()` from `<limits>` so it can detect a skipped write.
 
 Update time, controls, atmosphere, and other parameter values before each call.
 Treating a state-dependent lookup value as an independent constant omits its
@@ -379,15 +373,15 @@ For nonlinear sensor models, first evaluate their already derived Jacobian at
 the current state. If that numeric matrix has **11 nominal columns**, call
 `ConvertNavigationMeasurementJacobian(nominalJ, nominalState, H)` to map its four
 quaternion columns onto three attitude-error columns. The static helper accepts
-numeric values only and returns a matrix with the same row count and 10 columns.
+numeric values only and fills a matrix with the same row count and 10 columns.
 The nominal quaternion must have unit length; invalid dimensions or nonfinite
 values leave the output unchanged.
 
 ```cpp
 Eigen::MatrixXd H;
-if (astra::ExtendedKalmanFilter::ConvertNavigationMeasurementJacobian(
-        nominalJ, nominalState, H) != NUMX_OK) return;
-if (filter.SetMeasurementJacobian(H) != NUMX_OK) return;
+astra::ExtendedKalmanFilter::ConvertNavigationMeasurementJacobian(
+    nominalJ, nominalState, H);
+filter.SetMeasurementJacobian(H);
 ```
 
 Skip this conversion when the sensor function already returns `H` directly in

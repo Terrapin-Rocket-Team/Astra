@@ -80,7 +80,7 @@ def generate_jacobian_header(
     generated dimensions. Parameters become double fields in the supplied
     order. The context_name keyword is retained as the parameter struct's name;
     no context pointer or callback is emitted. All inputs, parameters, and
-    computed entries must be finite; dimensions are checked before any writes.
+    computed entries must be finite. Invalid evaluations leave the output unchanged.
     """
     states = _symbols(state_symbols, "state_symbols")
     parameters = _symbols(parameter_symbols, "parameter_symbols")
@@ -124,7 +124,6 @@ def generate_jacobian_header(
         "#pragma once",
         "#include <ArduinoEigen.h>",
         "#include <cmath>",
-        "#include <numx/numx_types.h>",
         "",
         f"namespace {namespace} {{",
         "",
@@ -136,13 +135,13 @@ def generate_jacobian_header(
     parameter_argument = f", const {context_name} &parameters" if parameters else ""
     lines.extend(
         [
-            f"inline numx_status_t {function_name}(const Eigen::VectorXd &input,",
-            f"                                    Eigen::MatrixXd &jacobian{parameter_argument})",
+            f"inline void {function_name}(const Eigen::VectorXd &input,",
+            f"    Eigen::MatrixXd &jacobian{parameter_argument})",
             "{",
             f"    if (input.size() != {len(states)} ||",
             f"        jacobian.rows() != {jacobian.rows} || jacobian.cols() != {jacobian.cols} ||",
             "        !input.allFinite()) {",
-            "        return NUMX_ERR_INVALID_ARG;",
+            "        return;",
             "    }",
         ]
     )
@@ -153,7 +152,7 @@ def generate_jacobian_header(
         lines.extend(
             [
                 f"    if ({finite_conditions}) {{",
-                "        return NUMX_ERR_INVALID_ARG;",
+                "        return;",
                 "    }",
             ]
         )
@@ -165,6 +164,7 @@ def generate_jacobian_header(
             lines.append(
                 f"    const double {replacements[symbol]} = parameters.{symbol};"
             )
+    lines.append(f"    Eigen::Matrix<double, {jacobian.rows}, {jacobian.cols}> candidate;")
     for row in range(jacobian.rows):
         for column in range(jacobian.cols):
             expression = jacobian[row, column].xreplace(replacements)
@@ -176,10 +176,12 @@ def generate_jacobian_header(
                 }
             )
             code = cxxcode(expression, standard="c++17")
-            lines.append(f"    jacobian({row}, {column}) = {code};")
+            lines.append(f"    candidate({row}, {column}) = {code};")
     lines.extend(
         [
-            "    return jacobian.allFinite() ? NUMX_OK : NUMX_ERR_INVALID_ARG;",
+            "    if (candidate.allFinite()) {",
+            "        jacobian = candidate;",
+            "    }",
             "}",
             "",
             f"}} // namespace {namespace}",

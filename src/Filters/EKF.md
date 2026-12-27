@@ -181,10 +181,11 @@ The model is nonlinear, so the filter becomes an EKF (a UKF is an option if hand
 **State propagation** uses the rate function
 `ExtendedKalmanFilter::Dynamics(state, inputs)`, which returns
 $\dot{x}=[\mathbf v,\mathbf a,\dot q,0]$ at one instant.
-`Predict(dt, inputs)` integrates those same equations with RK4 over an
-explicit positive interval in seconds. It is
-implemented as a discrete interval predictor, separate from `State` and
-`DefaultState`; applications must call it directly.
+`Predict(dt, inputs)` calls `numx_ode_rk4` once per positive interval in
+seconds. The solver advances the state and interval STM together. The EKF
+supplies their derivatives and numx handles all four stages and weights.
+Applications call this predictor directly, separately from `State` and
+`DefaultState`.
 
 **Covariance propagation.** RK4 advances the nominal state and the interval
 STM. Prediction adds the discrete process covariance $Q_k$ once per step.
@@ -227,11 +228,10 @@ Attitude blocks must use the same three-component attitude-error coordinates as 
 building firmware, then keep their formulas in ordinary compiled functions.
 `EvaluateDynamicsJacobian(nominalState, inputs)` now evaluates this proposal's
 continuous dynamics Jacobian and saves the numeric 10-by-10 `A`.
-`MeasurementJacobian(nominalState, inputs, model)` fills
-`NavigationMeasurementModel::jacobian` with the combined 6-by-10 matrix and
-`prediction` with the six predicted readings at the same state.
-`EvaluateAccelerometerJacobian(nominalState, inputs)` saves the last three
-rows of that matrix in `H`. The nominal input has
+`EvaluateAccelerometerJacobian(nominalState, inputs)` saves the 3-by-10
+specific-force Jacobian in `H`. For a joint measurement,
+`MeasurementJacobian(nominalState, inputs, H, prediction)` fills a 6-by-10
+matrix and a six-component vector at the same state. The nominal input has
 11 components `[p_x, p_y, p_z, v_x, v_y, v_z, q_1, q_2, q_3, q_4, c]`.
 The matrices use 10 right-local error coordinates
 `[dp_x, dp_y, dp_z, dv_x, dv_y, dv_z, dtheta_x, dtheta_y, dtheta_z, dc]`.
@@ -262,8 +262,8 @@ sensor dimensions on the same filter instance.
 Call the evaluators again as state or inputs change, then read the saved matrices
 through `GetDynamicsJacobian()` and `GetMeasurementJacobian()`. Numeric setters
 remain available for other models. No function pointers or symbolic expressions
-are stored onboard; check each returned status because invalid input leaves the
-last saved matrix intact. The predictor and correction wrappers perform their
+are stored onboard. Invalid input leaves the last saved matrix intact.
+The predictor and correction wrappers perform their
 required evaluations internally.
 
 **Measurement correction (implemented):**
@@ -276,22 +276,18 @@ injects the right-local attitude correction by quaternion multiplication, and
 normalizes the quaternion. It then transforms the full covariance with the
 right SO(3) reset Jacobian.
 
-`UpdateNavigation(measurements, inputs)` corrects the estimate once using
-the sensors with fresh readings at the same timestamp. Supply
-`NavigationMeasurements::values` and `covariance` in GPS East/North,
-barometer Up, body specific force X/Y/Z order. Set `hasGPS`, `hasBarometer`
-and `hasAccelerometer` for the available sensors. Position-only corrections
-use the fixed first three rows without evaluating the drag model.
-
-`UpdateBarometer(relativeAltitude, variance)`,
-`UpdateGPSHorizontal(localEN, covariance2x2)`, and
-`UpdateAccelerometer(specificForceBody, inputs, covariance3x3)` each call
-`UpdateNavigation` with one sensor selected. A successful update stores
-the selected rows in `H` and sets `measurementSize` accordingly. The full
-`R` stays available for the next update.
-Supply accelerometer model inputs at the current predicted/corrected state.
-Invalid inputs and unsuccessful calculations return a status without committing
-the candidate state and covariance. `GetState()` and `GetCovariance()` expose
+The caller checks which readings are fresh and valid, then calls
+`UpdateGPSHorizontal(localEN, covariance2x2)`,
+`UpdateBarometer(relativeAltitude, variance)` or
+`UpdateAccelerometer(specificForceBody, inputs, covariance3x3)` for each
+independent sensor. Each method computes only its own prediction and Jacobian
+and calls `UpdateEKF`. GPS and barometer updates skip the force model.
+Refresh the accelerometer inputs at the latest estimate before its call.
+Omitting a covariance or supplying an all-zero block uses that sensor's block
+of `R`. A successful update sets `H` and `measurementSize` for that sensor
+and preserves the full `R`.
+Invalid inputs and unsuccessful calculations leave the previous state and
+covariance unchanged. `GetState()` and `GetCovariance()` expose
 the saved estimates.
 
 `Rd` is the covariance of an individual sensor reading. If that reading is an
@@ -763,8 +759,8 @@ in ENU. In the body frame the predicted $z$ accelerometer reading is
 $T/m-\kappa b_z$. The inputs $T$ and $m$ are fixed when differentiating
 with respect to the state, so $T/m$ contributes zero to $H$.
 
-The matrix above shows all six channels at one nominal state. At each
-correction the EKF selects the rows for the sensors that reported.
+The matrix above shows all six channels at one nominal state. Each sensor
+method evaluates its own rows at the current estimate.
 
 ### Convert the Jacobians to discrete time — $F_k$ and $H_k$
 
@@ -865,7 +861,8 @@ by $F_k$, use $H_{k+1}$.
 ### Step 1 — Initialize the filter
 
 Call `Init(X0, P0)` with the 11-component starting estimate and its
-$10\times10$ error covariance.
+$10\times10$ error covariance. A successful call logs `EKF initialized`.
+Initialization, prediction and correction return `void` and silently skip invalid inputs.
 Set $t_{\mathrm{prev}}=t_0$.
 
 #### Process noise $Q_k$
@@ -980,8 +977,9 @@ as $\sigma_{\mathrm{accel}}^2\approx N^2 B=(0.015\times9.80665)^2\times500\appro
 For each prediction interval, set $\Delta t=t_{\mathrm{next}}-t_{\mathrm{prev}}$.
 Call `Predict(dt, inputs)` once for that positive interval. Start with
 $\hat X(t_{\mathrm{prev}})=\hat X^+$ and $\Phi(t_{\mathrm{prev}})=I_{10}$.
-At every RK4 stage, evaluate $f$ and $A$
-at the same nominal state and integrate
+Start `numx_ode_rk4` with the nominal state and identity STM. At every
+stage, `predictionDerivative` evaluates $f$ and $A$ at the same
+nominal state so the solver integrates
 
 $$
 \begin{aligned}
@@ -1007,25 +1005,26 @@ available, carry the prediction forward as the next starting estimate.
 
 ### Step 4 — Predict the sensor reading
 
-At the measurement timestamp, `UpdateNavigation` uses the following
-selection. Here $I$ lists the fresh rows, numbered from 1 as in $Y_k$.
+For independent readings at the same timestamp, call each sensor method
+once as shown below. Each call runs Steps 4 and 5 using the latest estimate.
 
 ```text
-I = rows for fresh sensors in GPS, barometer, accelerometer order
-if I is empty, skip correction
-if accelerometer is fresh:
-    H_full, y_hat_full = MeasurementJacobian(X_minus, inputs)
-else:
-    use the fixed position rows of H_full and the position in X_minus
-y     = Y[I]
-y_hat = y_hat_full[I]
-H     = H_full[I, :]
-R_s   = R_full[I, I]    # select both rows and columns
-UpdateEKF(y, y_hat, H, R_s)
+if GPS is fresh and valid:
+    UpdateGPSHorizontal([x_gps, y_gps])
+if barometer is fresh and valid:
+    UpdateBarometer(z_baro)
+if accelerometer is fresh and valid:
+    inputs = refresh physics inputs at the current state
+    UpdateAccelerometer(specificForceBody, inputs)
 ```
 
-For example, GPS and accelerometer together use rows 1, 2, 4, 5 and 6.
-Their correction uses a $5\times10$ Jacobian and a $5\times5$ covariance.
+Inside each method, $y$ is the reading, $\hat y=h_s(\hat X)$ is its prediction,
+$H$ is the sensor's error Jacobian, and $R_s$ is its noise covariance.
+The method calls `UpdateEKF(y, y_hat, H, R_s)` for Step 5. Carry the corrected
+state and covariance into the next call at this timestamp without predicting again.
+
+For correlated readings, use one joint `UpdateEKF` call with the matching
+prediction and Jacobian rows and the joint covariance, including cross-covariances.
 
 ### Step 5 — Correct the estimate and covariance
 

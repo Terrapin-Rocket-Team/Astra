@@ -10,7 +10,7 @@ replacement for the source.
 
 - Created: **2026-10-06** (America/New_York).
 - Created by: Divyansh Srivastava
-- Last updated: **2026-12-26**.
+- Last updated: **2026-12-27**.
 - Last updated by: OpenAI Codex (AI agent).
 - Initial review: library version **0.2.1**, repository commit **9664ffe**.
 
@@ -37,6 +37,10 @@ affected sections and record that update in the same change.
 | 2026-12-22 | OpenAI Codex (AI agent) | Exposed the nominal state derivative through ExtendedKalmanFilter::Dynamics and shared the force and state-rate equations with RK4. |
 | 2026-12-22 | OpenAI Codex (AI agent) | Documented the combined six-channel measurement prediction and Jacobian, fresh sensor selection, and covariance selection in UpdateNavigation. |
 | 2026-12-26 | OpenAI Codex (AI agent) | Documented fixed 100 Hz EKF process covariance, the six-channel measurement covariance in the header, and initialization and sensor update defaults. |
+| 2026-12-27 | OpenAI Codex (AI agent) | Removed the three- and six-argument EKF initialization overloads and documented Init(x0, P0) as the sole initializer. |
+| 2026-12-27 | OpenAI Codex (AI agent) | Replaced the EKF measurement structs and flag-based update with direct sensor corrections and separate matrix and vector outputs for joint measurements. |
+| 2026-12-27 | OpenAI Codex (AI agent) | Switched EKF operations and generated Jacobians to void, limited logging to successful initialization, and removed the unused numx dependency and Teensy compatibility override. |
+| 2026-12-27 | OpenAI Codex (AI agent) | Replaced the handwritten EKF RK4 stages with numx_ode_rk4, restored numx and Teensy compatibility settings, and documented the shared solver build flags. |
 
 ## What Astra is and how it reaches the flight computer
 
@@ -257,8 +261,7 @@ implemented. `Init(x0, P0)` takes an 11-component nominal state and a
 10-by-10 error covariance and keeps the protected `Q` and `R` fields.
 Their initial diagonals are in `ExtendedKalmanFilter.h`. The 100 Hz starting
 `Q` assumes 1 m/s² acceleration error on each axis and zero attitude and drag
-process noise pending tuning. Both `Init(x0, P0, Q)` and the six-matrix
-overload now take a fixed 10-by-10 discrete covariance per prediction.
+process noise pending tuning. The only initializer is `Init(x0, P0)`.
 Call `Predict(dt, inputs)` with a positive interval in seconds.
 The static `ExtendedKalmanFilter::Dynamics(state, inputs)` evaluates the same
 11 nominal rates `[v_ENU, a_ENU, qDot_wxyz, 0]` as RK4 without initializing or
@@ -266,7 +269,11 @@ advancing a filter. It requires a unit quaternion and current force inputs,
 skips Jacobian calculations, and returns an empty vector on invalid input.
 
 Prediction advances the nonlinear nominal state and interval STM `F`
-together with RK4, starting each interval with identity STM. It then applies
+in a single `numx_ode_rk4` step, starting each interval with identity STM.
+The solver buffer holds 11 state values, 100 STM entries and 19 constant
+values for the starting altitude, Mach and model inputs. The internal
+derivative callback returns a numx status to abort invalid steps. The public
+`Predict` method remains void and only commits a successful step. It applies
 `P = F P F^T + Q` once. The stored `Q` stays fixed when `dt` changes. The continuous
 Jacobian `A` is saved at the endpoint. Const-reference getters expose state,
 covariance, interval transition, and discrete process covariance through
@@ -280,24 +287,25 @@ coordinates and maps their Jacobian into error coordinates. Correction uses an
 LDLT innovation solve, Joseph covariance form, right-multiplicative quaternion
 injection, quaternion normalization, and a full covariance transformation with
 the right SO(3) reset Jacobian. Invalid inputs or unsuccessful calculations
-return a numx status code without committing the candidate state/covariance.
+leave the previous state and covariance intact. EKF operations that write
+results return `void`. Only successful `Init` calls log `EKF initialized`.
 
-`MeasurementJacobian(state, inputs, model)` fills a caller-owned
-`NavigationMeasurementModel` with the 6-by-10 `jacobian` and six-component
-`prediction` in GPS East/North, barometer Up, body specific force X/Y/Z order.
-`UpdateNavigation(measurements, inputs)` accepts a `NavigationMeasurements`
-with `values` and `covariance` in that order. Set `hasGPS`, `hasBarometer` and
-`hasAccelerometer` for fresh readings at one timestamp. The correction selects
-the corresponding rows and both covariance axes, preserving cross-covariances.
-Position-only updates skip the force model. Skip the call if no sensor is fresh.
+Call the EKF sensor methods directly for fresh, valid readings. Each method
+builds its own prediction and error Jacobian and calls `UpdateEKF` once.
+`UpdateGPSHorizontal(localEN, covariance2x2)` and
+`UpdateBarometer(relativeAltitude, variance)` skip the force model.
+`UpdateAccelerometer(specificForceBody, inputs, covariance3x3)` requires
+physics inputs refreshed at the current estimate. Omitted or all-zero
+noise arguments use the corresponding block of the stored 6-by-6 `R`.
+A nonzero override applies to that call only. A successful correction sets
+`measurementSize` and `H` to the most recent sensor's rows.
 
-`UpdateBarometer(relativeAltitude, variance)`,
-`UpdateGPSHorizontal(localEN, covariance2x2)`, and
-`UpdateAccelerometer(specificForceBody, inputs, covariance3x3)` call the
-same update for one sensor. A successful correction switches `measurementSize`
-and `H` to the selected rows. The stored 6-by-6 `R` stays intact. Omitted
-wrapper covariance or an all-zero selected block uses the corresponding
-submatrix of `R`. A nonzero selected block overrides it for that update.
+`MeasurementJacobian(state, inputs, H, prediction)` fills a 6-by-10 matrix
+and six-component vector in GPS East/North, barometer Up, body specific force
+X/Y/Z order. For correlated sensors, use the corresponding rows with
+`UpdateEKF` and a joint covariance instead of processing those samples separately.
+
+
 `DiscretizeMeasurementNoise(V, averagingInterval, Rd)` only converts
 continuous white-noise intensity to covariance of an average, `V / interval`;
 the averaging window is not automatically the prediction timestep.
@@ -309,9 +317,9 @@ measurement formulas and saves `H`. `EvaluateBarometerJacobian()` and
 `EvaluateGPSHorizontalJacobian()` save their fixed measurement mappings. These
 standalone measurement evaluators require active `measurementSize` to match the
 selected sensor; the correction wrappers handle changing sensor dimensions.
-The predictor and wrappers evaluate the required formulas internally. These
-are ordinary function calls without callbacks or stored contexts; formulas live
-in compiled code and numeric results are saved in existing fields.
+The predictor and wrappers call these compiled Jacobian formulas directly.
+Only the ODE solver needs a derivative callback. It reads the step's inputs
+from its own buffer without shared mutable state.
 
 The navigation evaluators require nominal `stateSize` 11 and use 10 right-local
 error coordinates. `NavigationModelInputs` carries the current mass, thrust,
@@ -338,8 +346,8 @@ have been removed.
 `H` has active `measurementSize` rows (2 for GPS, 1 for barometer, 3 for
 accelerometer, 6 for all), and both matrices must use the same error-column count once stored.
 After navigation initialization this count is 10, separate from nominal
-`stateSize` 11. Invalid dimensions or nonfinite values return a numx status code
-and leave the saved matrix unchanged. Supply the covariance's error-coordinate
+`stateSize` 11. Invalid dimensions or nonfinite values leave the saved
+matrix unchanged. Supply the covariance's error-coordinate
 Jacobians, including continuous attitude-error dynamics for `A`; the interval
 transition `F` is a different matrix.
 
@@ -496,10 +504,10 @@ to avoid PlatformIO archive/cache contention.
 
 Hardware drivers depend on external sensor libraries listed in both manifests.
 Many versions are unpinned; explicit references include MS5611 `#0.4.1`,
-ArduinoEigen `^0.3.2`, numx `^0.1.0`, and Astra-Support `#main`. The EKF uses numx's
-status codes for matrix validation. The Teensy environment uses soft
-library compatibility checks because numx's platform metadata omits Teensy;
-framework checks remain enabled. Avoid platform-only includes
+ArduinoEigen `^0.3.2`, numx `^0.1.0` and Astra-Support `#main`. Build both
+numx and Astra with `-DNUMX_USE_DOUBLE -DNUMX_MAX_ODE_DIM=130` in every
+application. The Teensy environment uses soft compatibility checks because
+numx omits Teensy from its declared platforms. Avoid platform-only includes
 leaking into native paths; preserve the platform guards around storage and
 hardware code. `get_version.py` derives `ASTRA_VERSION` from the manifest's major
 and minor version plus a seven-character Git hash.
