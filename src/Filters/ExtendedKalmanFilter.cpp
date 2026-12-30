@@ -6,6 +6,8 @@ namespace astra {
 
 using namespace Eigen;
 
+#pragma region Shared Helpers
+
 struct NavigationForces {
     Matrix3d rotation;
     Vector3d dragAcceleration = Vector3d::Zero();
@@ -67,6 +69,40 @@ static Matrix3d skew(const Vector3d &value)
               -value.y(), value.x(), 0;
     return result;
 }
+
+#pragma endregion // Shared Helpers
+
+#pragma region Initialization
+
+// Stores the dimensions used by the state and its A/H Jacobians.
+ExtendedKalmanFilter::ExtendedKalmanFilter(int measurementSize, int controlSize, int stateSize)
+    : measurementSize(measurementSize), controlSize(controlSize), stateSize(stateSize)
+{
+}
+
+// Step 1 initializes the nominal state and error covariance while preserving the configured Q and R.
+void ExtendedKalmanFilter::Init(const VectorXd &x_in, const MatrixXd &P_in)
+{
+    VectorXd initialState = x_in;
+    if (stateSize != 11 || measurementSize < 0 || controlSize < 0 ||
+        !isValidCovariance(P_in, 10) || !isValidCovariance(Q, 10) ||
+        !normalizeNavigationState(initialState)) {
+        return;
+    }
+    const MatrixXd initialCovariance = 0.5 * P_in + 0.5 * P_in.transpose();
+    X = initialState;
+    P = initialCovariance;
+    A.resize(0, 0);
+    H.resize(0, 0);
+    K.resize(0, 0);
+    F = MatrixXd::Identity(10, 10);
+    initialized = true;
+    LOGI("EKF initialized");
+}
+
+#pragma endregion // Initialization
+
+#pragma region Navigation Dynamics
 
 // Step 2 computes the forces once so the nominal dynamics and their optional linearization use the same acceleration.
 static bool evaluateNavigationForces(const VectorXd &state,
@@ -143,6 +179,10 @@ VectorXd ExtendedKalmanFilter::Dynamics(const VectorXd &state,
     }
     return xDot;
 }
+
+#pragma endregion // Navigation Dynamics
+
+#pragma region Jacobian Calculations
 
 // Evaluates the drag derivatives needed for the dynamics and accelerometer Jacobians.
 //evaluates drag and stuff using lookup table values and current state. NEED TO CHECK
@@ -267,157 +307,11 @@ void ExtendedKalmanFilter::MeasurementJacobian(
     prediction.tail<3>() = specificForce;
 }
 
-// numx has no user-data argument, so each solve carries its own constant inputs after X and Phi.
-using IntervalSTM = FixedMatrix<10, 10>;
-enum PredictionOffset : numx_size_t {
-    StmOffset = 11,
-    Altitude0 = StmOffset + IntervalSTM::SizeAtCompileTime,
-    Mach0, Mass, Thrust, Density, DensityGradient, SoundSpeed, SoundSpeedGradient,
-    BodyCd, BodyCdSlope, ReferenceArea, AirbrakeArea, AirbrakeSlope,
-    Wind, Rates = Wind + 3, PredictionSize = Rates + 3
-};
-static_assert(std::is_same_v<numx_real_t, double>, "Build Astra and numx with NUMX_USE_DOUBLE");
-static_assert(NUMX_MAX_ODE_DIM >= PredictionSize, "Build Astra and numx with NUMX_MAX_ODE_DIM >= 130");
+#pragma endregion // Jacobian Calculations
 
-// Step 2 starts the interval at the current state and identity STM so only this interval advances P.
-static VectorXd initialPredictionValues(
-    const VectorXd &state, const ExtendedKalmanFilter::NavigationModelInputs &inputs)
-{
-    VectorXd y(PredictionSize);
-    y.head<StmOffset>() = state;
-    Map<IntervalSTM>(y.data() + StmOffset).setIdentity();
-    y[Altitude0] = state(2);
-    y[Mach0] = (state.segment<3>(3) - inputs.windENU).stableNorm() / inputs.soundSpeed;
-    y[Mass] = inputs.mass;
-    y[Thrust] = inputs.thrust;
-    y[Density] = inputs.density;
-    y[DensityGradient] = inputs.densityGradient;
-    y[SoundSpeed] = inputs.soundSpeed;
-    y[SoundSpeedGradient] = inputs.soundSpeedGradient;
-    y[BodyCd] = inputs.bodyDragCoefficient;
-    y[BodyCdSlope] = inputs.bodyDragCoefficientMachSlope;
-    y[ReferenceArea] = inputs.referenceArea;
-    y[AirbrakeArea] = inputs.airbrakeDragArea;
-    y[AirbrakeSlope] = inputs.airbrakeDragAreaMachSlope;
-    y.segment<3>(Wind) = inputs.windENU;
-    y.segment<3>(Rates) = inputs.bodyRates;
-    return y;
-}
-
-// Step 2 adjusts the initial atmosphere and drag values for the altitude and Mach at this solver stage.
-static bool inputsAtState(const double *y, const VectorXd &state,
-                          ExtendedKalmanFilter::NavigationModelInputs &inputs)
-{
-    const double altitudeChange = state(2) - y[Altitude0];
-    inputs.mass = y[Mass];
-    inputs.thrust = y[Thrust];
-    inputs.densityGradient = y[DensityGradient];
-    inputs.density = y[Density] + inputs.densityGradient * altitudeChange;
-    inputs.soundSpeedGradient = y[SoundSpeedGradient];
-    inputs.soundSpeed = y[SoundSpeed] + inputs.soundSpeedGradient * altitudeChange;
-    if (!std::isfinite(inputs.soundSpeed) || inputs.soundSpeed <= 0) {
-        return false;
-    }
-    inputs.windENU = Map<const Vector3d>(y + Wind);
-    inputs.bodyRates = Map<const Vector3d>(y + Rates);
-    const double mach = (state.segment<3>(3) - inputs.windENU).stableNorm() / inputs.soundSpeed;
-    const double machChange = mach - y[Mach0];
-    inputs.referenceArea = y[ReferenceArea];
-    inputs.bodyDragCoefficientMachSlope = y[BodyCdSlope];
-    inputs.bodyDragCoefficient = y[BodyCd] + y[BodyCdSlope] * machChange;
-    inputs.airbrakeDragAreaMachSlope = y[AirbrakeSlope];
-    inputs.airbrakeDragArea = y[AirbrakeArea] + y[AirbrakeSlope] * machChange;
-    return std::isfinite(machChange);
-}
-
-// Step 2 supplies f(X) and A(X) Phi to numx at the same stage and stops the solve if either rate is invalid.
-static numx_status_t predictionDerivative(double, const double *y, numx_size_t n, double *dy)
-{
-    if (n != PredictionSize) {
-        return NUMX_ERR_INVALID_ARG;
-    }
-    VectorXd state = Map<const VectorXd>(y, StmOffset);
-    ExtendedKalmanFilter::NavigationModelInputs inputs;
-    NavigationLinearization model;
-    if (!normalizeNavigationState(state) || !inputsAtState(y, state, inputs) ||
-        !linearizeNavigation(state, inputs, model)) {
-        return NUMX_ERR_INVALID_ARG;
-    }
-    Map<VectorXd> rates(dy, PredictionSize);
-    rates.head<StmOffset>() = navigationDynamics(state, inputs.bodyRates, model);
-    Map<IntervalSTM> phiDot(dy + StmOffset);
-    phiDot.noalias() = navigationDynamicsJacobian(model, inputs) * Map<const IntervalSTM>(y + StmOffset);
-    rates.tail(PredictionSize - Altitude0).setZero();
-    return rates.allFinite() ? NUMX_OK : NUMX_ERR_INVALID_ARG;
-}
-
-// Stores the dimensions used by the state and its A/H Jacobians.
-ExtendedKalmanFilter::ExtendedKalmanFilter(int measurementSize, int controlSize, int stateSize)
-    : measurementSize(measurementSize), controlSize(controlSize), stateSize(stateSize)
-{
-}
-
-// Step 1 initializes the nominal state and error covariance while preserving the configured Q and R.
-void ExtendedKalmanFilter::Init(const VectorXd &x_in, const MatrixXd &P_in)
-{
-    VectorXd initialState = x_in;
-    if (stateSize != 11 || measurementSize < 0 || controlSize < 0 ||
-        !isValidCovariance(P_in, 10) || !isValidCovariance(Q, 10) ||
-        !normalizeNavigationState(initialState)) {
-        return;
-    }
-    const MatrixXd initialCovariance = 0.5 * P_in + 0.5 * P_in.transpose();
-    X = initialState;
-    P = initialCovariance;
-    A.resize(0, 0);
-    H.resize(0, 0);
-    K.resize(0, 0);
-    F = MatrixXd::Identity(10, 10);
-    initialized = true;
-    LOGI("EKF initialized");
-}
-
-// Steps 2 and 3 propagate the state and STM before applying P_minus = F P_plus F_transpose + Q_k once.
-void ExtendedKalmanFilter::Predict(double dt, const NavigationModelInputs &inputs)
-{
-    if (!initialized || stateSize != 11 || !std::isfinite(dt) || dt <= 0 ||
-        X.size() != 11 || !isValidCovariance(P, 10) || !isValidCovariance(Q, 10) ||
-        !std::isfinite(inputs.soundSpeed) || inputs.soundSpeed <= 0) {
-        return;
-    }
-    VectorXd y = initialPredictionValues(X, inputs);
-    if (!y.allFinite() ||
-        numx_ode_rk4(predictionDerivative, 0.0, y.data(), PredictionSize, dt, 1, y.data()) != NUMX_OK) {
-        return;
-    }
-
-    VectorXd predictedState = y.head<StmOffset>();
-    MatrixXd transition = Map<const IntervalSTM>(y.data() + StmOffset);
-    if (!normalizeNavigationState(predictedState) || !transition.allFinite()) {
-        return;
-    }
-    MatrixXd predictedCovariance = transition * P * transition.transpose() + Q;
-    predictedCovariance = (0.5 * predictedCovariance
-        + 0.5 * predictedCovariance.transpose()).eval();
-    NavigationModelInputs endpointInputs;
-    NavigationLinearization endpointModel;
-    if (!isValidCovariance(predictedCovariance, 10) ||
-        !inputsAtState(y.data(), predictedState, endpointInputs) ||
-        !linearizeNavigation(predictedState, endpointInputs, endpointModel)) {
-        return;
-    }
-    MatrixXd endpointDynamics = navigationDynamicsJacobian(endpointModel, endpointInputs);
-    if (!endpointDynamics.allFinite()) {
-        return;
-    }
-    X.swap(predictedState); //use .swap to avoid copy; internal pointers switch
-    P.swap(predictedCovariance);
-    F.swap(transition);
-    A.swap(endpointDynamics);
-}
+#pragma region Jacobian Setters
 
 // Stores the supplied numerical continuous error-dynamics Jacobian A.
-//stored jacobian 
 void ExtendedKalmanFilter::SetDynamicsJacobian(const MatrixXd &value)
 {
     if (stateSize <= 0 || value.rows() <= 0 || value.rows() != value.cols() ||
@@ -430,7 +324,6 @@ void ExtendedKalmanFilter::SetDynamicsJacobian(const MatrixXd &value)
 }
 
 // Stores the supplied numerical measurement Jacobian H in error coordinates.
-//stored jacobian
 void ExtendedKalmanFilter::SetMeasurementJacobian(const MatrixXd &value)
 {
     if (stateSize <= 0 || measurementSize <= 0 || value.rows() != measurementSize ||
@@ -442,8 +335,11 @@ void ExtendedKalmanFilter::SetMeasurementJacobian(const MatrixXd &value)
     H = value;
 }
 
+#pragma endregion // Jacobian Setters
+
+#pragma region Jacobian Evaluation
+
 // Evaluates the prederived right-local navigation dynamics Jacobian and saves A.
-//evaluating jacobian
 void ExtendedKalmanFilter::EvaluateDynamicsJacobian(
     const VectorXd &nominalState, const NavigationModelInputs &inputs)
 {
@@ -460,7 +356,6 @@ void ExtendedKalmanFilter::EvaluateDynamicsJacobian(
 }
 
 // Evaluates the prederived specific-force measurement Jacobian and saves H.
-//evaluating jacobian
 void ExtendedKalmanFilter::EvaluateAccelerometerJacobian(
     const VectorXd &nominalState, const NavigationModelInputs &inputs)
 {
@@ -475,7 +370,6 @@ void ExtendedKalmanFilter::EvaluateAccelerometerJacobian(
 }
 
 // Evaluates the fixed relative-altitude Jacobian and saves H.
-//evaluating jacobian
 void ExtendedKalmanFilter::EvaluateBarometerJacobian()
 {
     if (stateSize != 11 || measurementSize != 1 ||
@@ -486,7 +380,6 @@ void ExtendedKalmanFilter::EvaluateBarometerJacobian()
 }
 
 // Evaluates the fixed East/North position Jacobian and saves H.
-//evaluating jacobian
 void ExtendedKalmanFilter::EvaluateGPSHorizontalJacobian()
 {
     if (stateSize != 11 || measurementSize != 2 ||
@@ -496,8 +389,11 @@ void ExtendedKalmanFilter::EvaluateGPSHorizontalJacobian()
     H = GPSHorizontalJacobian();
 }
 
+#pragma endregion // Jacobian Evaluation
+
+#pragma region Jacobian Mappings
+
 // Returns the barometer measurement Jacobian H_baro that selects the Up position error.
-//maping jacobian
 FixedMatrix<1, 10> ExtendedKalmanFilter::BarometerJacobian()
 {
     // Columns: [dp_E dp_N dp_U dv_E dv_N dv_U dth_x dth_y dth_z dc].
@@ -507,7 +403,6 @@ FixedMatrix<1, 10> ExtendedKalmanFilter::BarometerJacobian()
 }
 
 // Returns the GPS measurement Jacobian H_gps that selects East and North position errors.
-//mapping jacobian
 FixedMatrix<2, 10> ExtendedKalmanFilter::GPSHorizontalJacobian()
 {
     // Columns: [dp_E dp_N dp_U dv_E dv_N dv_U dth_x dth_y dth_z dc].
@@ -517,7 +412,6 @@ FixedMatrix<2, 10> ExtendedKalmanFilter::GPSHorizontalJacobian()
 }
 
 // Converts a supplied nominal sensor Jacobian J into the right-local measurement Jacobian H.
-//Mapping jacobian 
 void ExtendedKalmanFilter::ConvertNavigationMeasurementJacobian(
     const MatrixXd &nominalJacobian, const VectorXd &nominalState,
     MatrixXd &measurementJacobian)
@@ -553,6 +447,135 @@ void ExtendedKalmanFilter::ConvertNavigationMeasurementJacobian(
     }
     measurementJacobian = errorMeasurementJacobian;
 }
+
+#pragma endregion // Jacobian Mappings
+
+#pragma region Predict Step
+
+#pragma region RK4 Helpers
+
+using IntervalSTM = FixedMatrix<10, 10>;
+static_assert(std::is_same_v<numx_real_t, double>, "Build Astra and numx with NUMX_USE_DOUBLE");
+static_assert(NUMX_MAX_ODE_DIM >= 130, "Build Astra and numx with NUMX_MAX_ODE_DIM >= 130");
+
+// Step 2 starts the interval at the current state and identity STM so only this interval advances P.
+static VectorXd initialPredictionValues(
+    const VectorXd &state, const ExtendedKalmanFilter::NavigationModelInputs &inputs)
+{
+    // y[0..10] holds the state, y[11..110] the STM, and y[111..129] the inputs held fixed during RK4.
+    VectorXd y(130);
+    y.head<11>() = state;
+    Map<IntervalSTM>(y.data() + 11).setIdentity();
+
+    y[111] = state(2); // Initial altitude
+    y[112] = (state.segment<3>(3) - inputs.windENU).stableNorm() / inputs.soundSpeed; // Initial Mach
+    y[113] = inputs.mass;
+    y[114] = inputs.thrust;
+    y[115] = inputs.density;
+    y[116] = inputs.densityGradient;
+    y[117] = inputs.soundSpeed;
+    y[118] = inputs.soundSpeedGradient;
+    y[119] = inputs.bodyDragCoefficient;
+    y[120] = inputs.bodyDragCoefficientMachSlope;
+    y[121] = inputs.referenceArea;
+    y[122] = inputs.airbrakeDragArea;
+    y[123] = inputs.airbrakeDragAreaMachSlope;
+    y.segment<3>(124) = inputs.windENU;
+    y.segment<3>(127) = inputs.bodyRates;
+    return y;
+}
+
+// Step 2 adjusts the initial atmosphere and drag values for the altitude and Mach at this solver stage.
+static bool inputsAtState(const double *y, const VectorXd &state,
+                          ExtendedKalmanFilter::NavigationModelInputs &inputs)
+{
+    const double altitudeChange = state(2) - y[111];
+    inputs.mass = y[113];
+    inputs.thrust = y[114];
+    inputs.densityGradient = y[116];
+    inputs.density = y[115] + inputs.densityGradient * altitudeChange;
+    inputs.soundSpeedGradient = y[118];
+    inputs.soundSpeed = y[117] + inputs.soundSpeedGradient * altitudeChange;
+    if (!std::isfinite(inputs.soundSpeed) || inputs.soundSpeed <= 0) {
+        return false;
+    }
+    inputs.windENU = Map<const Vector3d>(y + 124);
+    inputs.bodyRates = Map<const Vector3d>(y + 127);
+    const double mach = (state.segment<3>(3) - inputs.windENU).stableNorm() / inputs.soundSpeed;
+    const double machChange = mach - y[112];
+    inputs.referenceArea = y[121];
+    inputs.bodyDragCoefficientMachSlope = y[120];
+    inputs.bodyDragCoefficient = y[119] + y[120] * machChange;
+    inputs.airbrakeDragAreaMachSlope = y[123];
+    inputs.airbrakeDragArea = y[122] + y[123] * machChange;
+    return std::isfinite(machChange);
+}
+
+// Step 2 supplies f(X) and A(X) Phi to numx at the same stage and stops the solve if either rate is invalid.
+static numx_status_t predictionDerivative(double, const double *y, numx_size_t n, double *dy)
+{
+    if (n != 130) {
+        return NUMX_ERR_INVALID_ARG;
+    }
+    VectorXd state = Map<const VectorXd>(y, 11);
+    ExtendedKalmanFilter::NavigationModelInputs inputs;
+    NavigationLinearization model;
+    if (!normalizeNavigationState(state) || !inputsAtState(y, state, inputs) ||
+        !linearizeNavigation(state, inputs, model)) {
+        return NUMX_ERR_INVALID_ARG;
+    }
+    Map<VectorXd> rates(dy, 130);
+    rates.head<11>() = navigationDynamics(state, inputs.bodyRates, model);
+    Map<IntervalSTM> phiDot(dy + 11);
+    phiDot.noalias() = navigationDynamicsJacobian(model, inputs) * Map<const IntervalSTM>(y + 11);
+    rates.tail<19>().setZero(); // The reference values and model inputs stay constant during the step.
+    return rates.allFinite() ? NUMX_OK : NUMX_ERR_INVALID_ARG;
+}
+
+#pragma endregion // RK4 Helpers
+
+// Steps 2 and 3 propagate the state and STM before applying P_minus = F P_plus F_transpose + Q_k once.
+void ExtendedKalmanFilter::Predict(double dt, const NavigationModelInputs &inputs)
+{
+    if (!initialized || stateSize != 11 || !std::isfinite(dt) || dt <= 0 ||
+        X.size() != 11 || !isValidCovariance(P, 10) || !isValidCovariance(Q, 10) ||
+        !std::isfinite(inputs.soundSpeed) || inputs.soundSpeed <= 0) {
+        return;
+    }
+    VectorXd y = initialPredictionValues(X, inputs);
+    if (!y.allFinite() ||
+        numx_ode_rk4(predictionDerivative, 0.0, y.data(), 130, dt, 1, y.data()) != NUMX_OK) {
+        return;
+    }
+
+    VectorXd predictedState = y.head<11>();
+    MatrixXd transition = Map<const IntervalSTM>(y.data() + 11);
+    if (!normalizeNavigationState(predictedState) || !transition.allFinite()) {
+        return;
+    }
+    MatrixXd predictedCovariance = transition * P * transition.transpose() + Q;
+    predictedCovariance = (0.5 * predictedCovariance
+        + 0.5 * predictedCovariance.transpose()).eval();
+    NavigationModelInputs endpointInputs;
+    NavigationLinearization endpointModel;
+    if (!isValidCovariance(predictedCovariance, 10) ||
+        !inputsAtState(y.data(), predictedState, endpointInputs) ||
+        !linearizeNavigation(predictedState, endpointInputs, endpointModel)) {
+        return;
+    }
+    MatrixXd endpointDynamics = navigationDynamicsJacobian(endpointModel, endpointInputs);
+    if (!endpointDynamics.allFinite()) {
+        return;
+    }
+    X.swap(predictedState); //use .swap to avoid copy; internal pointers switch
+    P.swap(predictedCovariance);
+    F.swap(transition);
+    A.swap(endpointDynamics);
+}
+
+#pragma endregion // Predict Step
+
+#pragma region Update Step
 
 // Step 5 injects the right-local attitude correction and computes its covariance-reset Jacobian to keep P consistent with the corrected quaternion.
 static bool injectMeasurementCorrection(VectorXd &state,
@@ -682,6 +705,8 @@ void ExtendedKalmanFilter::Update(
     UpdateEKF(z, predictedMeasurement, measurementJacobian, measurementCovariance);
 }
 
+#pragma region Sensor Updates
+
 // Steps 4 and 5 compare relative altitude with the current Up position to correct the estimate.
 void ExtendedKalmanFilter::UpdateBarometer(double relativeAltitude, double variance)
 {
@@ -724,6 +749,12 @@ void ExtendedKalmanFilter::UpdateAccelerometer(
     UpdateEKF(specificForce, prediction, jacobian, noise);
 }
 
+#pragma endregion // Sensor Updates
+
+#pragma endregion // Update Step
+
+#pragma region Measurement Noise
+
 // Step 4 converts continuous white-noise intensity into covariance for a sensor reading averaged over its interval.
 void ExtendedKalmanFilter::DiscretizeMeasurementNoise(
     const MatrixXd &continuousIntensity, double averagingInterval,
@@ -741,5 +772,7 @@ void ExtendedKalmanFilter::DiscretizeMeasurementNoise(
     }
     measurementCovariance.swap(candidate);
 }
+
+#pragma endregion // Measurement Noise
 
 } // namespace astra
